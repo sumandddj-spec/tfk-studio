@@ -19,3 +19,4 @@ jobs:
         with: { path: dashboard }
       - id: deployment
         uses: actions/deploy-pages@v4
+# redeploy after a transient Pages failure
