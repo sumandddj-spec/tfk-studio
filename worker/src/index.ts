@@ -1,6 +1,7 @@
 // @ts-ignore bundled as text via wrangler [[rules]]
 import RENDER_PY from "../../kaggle/render.py";
 import { buildSrt } from "./srt";
+import { parseTranslation, type Tr } from "./trparse";
 import { mintRunToken, validRunToken } from "./runtoken";
 import { verifyGithubOidc, fetchGithubJwks } from "./ghoidc";
 
@@ -105,32 +106,54 @@ const LLAMA_LANGS = ["hi", "es", "fr", "pt", "it"]; // languages the free Llama 
 const chosenLangs = (env: Env) => String(env.LANGS ?? "").split(/[\s,]+/).map(x => x.trim().toLowerCase()).filter((x, i, a) => LANG[x] && a.indexOf(x) === i).slice(0, 4);
 const hashtagLine = (job: Job) => job.hashtags.map(h => "#" + String(h).replace(/^#/, "")).join(" ");
 
-async function geminiText(env: Env, prompt: string, ms = 45000): Promise<string> {
+async function geminiText(env: Env, prompt: string, ms = 45000, json = true): Promise<string> {
   const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent", {
     method: "POST", headers: { "x-goog-api-key": env.GEMINI_API_KEY, "content-type": "application/json" },
-    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.4, thinkingConfig: { thinkingLevel: "low" } } }),
+    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { ...(json ? { responseMimeType: "application/json" } : {}), temperature: 0.4, thinkingConfig: { thinkingLevel: "low" } } }),
     signal: AbortSignal.timeout(ms) });
   if (!r.ok) throw new Error(`Gemini ${r.status}`);
   return ((await r.json()) as any).candidates[0].content.parts[0].text as string;
 }
-const jsonOf = (t: string) => JSON.parse(t.slice(t.indexOf("{"), t.lastIndexOf("}") + 1));
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
-// Translates title, hook, caption and every narration. Never throws: a failure just means no extra languages for this video.
+// Translates title, hook, caption and every narration, one language at a time and all languages in parallel.
+// Each language gets up to two Gemini tries and two Llama tries (Llama only for languages it handles); replies are plain labelled
+// lines, parsed leniently. Never throws: a language that still fails is simply left out for this video.
 async function translateJob(env: Env, job: Job): Promise<void> {
   const langs = chosenLangs(env); if (!langs.length || !job.scenes?.length) return;
-  const n = job.scenes.length, src = { title: job.title, hook: job.hook || "", caption: job.caption, narrations: job.scenes.map(x => x.narration) };
-  const okTr = (x: any) => x && typeof x.title === "string" && Array.isArray(x.narrations) && x.narrations.length === n && x.narrations.every((t: any) => typeof t === "string" && t.trim());
-  const clean = (x: any) => ({ title: String(x.title).slice(0, 90), hook: String(x.hook || "").slice(0, 40), caption: String(x.caption || "").slice(0, 400), narrations: x.narrations.map((t: any) => String(t)) });
-  const ask = (codes: string[]) => `Translate this children's (ages 5-9) video script from English into: ${codes.map(l => `${l} (${LANG[l].name})`).join(", ")}. Keep the same warm spoken tone and keep each narration about the same length as the English one, because it must fit the same time. Keep exactly ${n} narrations in the same order. The hook has plain letters only, no emoji. Return ONLY JSON shaped {"<code>":{"title":"","hook":"","caption":"","narrations":[""]}} with one entry per code.\nSOURCE: ${JSON.stringify(src)}`;
-  const out: Record<string, { title: string; hook: string; caption: string; narrations: string[] }> = {};
-  try { const j = jsonOf(await geminiText(env, ask(langs), 60000)); for (const l of langs) if (okTr(j[l])) out[l] = clean(j[l]); }
-  catch (e: any) { ev(job, "Gemini translation failed: " + String(e.message).slice(0, 100)); }
-  for (const l of langs.filter(x => !out[x] && LLAMA_LANGS.includes(x))) {
-    try {
-      const o = await env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", { messages: [{ role: "user", content: ask([l]) }], max_tokens: 2800 });
-      const j = jsonOf(String(o.choices?.[0]?.message?.content ?? o.response ?? "")); if (okTr(j[l])) out[l] = clean(j[l]);
-    } catch (e: any) { ev(job, `Llama translation to ${l} failed: ` + String(e.message).slice(0, 80)); }
-  }
+  const n = job.scenes.length;
+  const clean = (x: Tr): Tr => ({ title: x.title.slice(0, 90), hook: x.hook.slice(0, 40), caption: x.caption.slice(0, 400), narrations: x.narrations });
+  const ask = (l: string) => `Translate this children's (ages 5-9) video script from English into ${LANG[l].name}. Keep the same warm spoken tone, and keep each narration about the same length as the English one because it has to fit the same time. Write the ${LANG[l].name} text in its normal script. The hook uses plain letters only, no emoji.
+Reply with ONLY these lines, nothing else, one item per line, no quotation marks around the text, no markdown:
+TITLE: <title>
+HOOK: <hook>
+CAPTION: <caption>
+${Array.from({ length: n }, (_, i) => `${i + 1}: <narration ${i + 1}>`).join("\n")}
+
+ENGLISH SOURCE
+TITLE: ${job.title}
+HOOK: ${job.hook || ""}
+CAPTION: ${String(job.caption || "").replace(/\s*\n+\s*/g, " ")}
+${job.scenes.map((x, i) => `${i + 1}: ${String(x.narration).replace(/\s*\n+\s*/g, " ")}`).join("\n")}`;
+  const errs: Record<string, string[]> = {};
+  const one = async (l: string): Promise<[string, Tr | null]> => {
+    const note = (m: string) => (errs[l] ||= []).push(m);
+    const prompt = ask(l);
+    let skipGemini = false;
+    for (let t = 0; t < 2 && !skipGemini; t++) {
+      try { const r = parseTranslation(await geminiText(env, prompt, 40000, false), l, n); if (r) return [l, clean(r)]; note("Gemini reply not usable"); }
+      catch (e: any) { const m = String(e.message); note(m.slice(0, 40)); if (/ 429/.test(m)) skipGemini = true; else await sleep(2000); }
+    }
+    if (LLAMA_LANGS.includes(l)) for (let t = 0; t < 2; t++) {
+      try {
+        const o: any = await env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", { messages: [{ role: "user", content: prompt }], max_tokens: 3000, temperature: 0.3 });
+        const r = parseTranslation(String(o.choices?.[0]?.message?.content ?? o.response ?? ""), l, n); if (r) return [l, clean(r)]; note("Llama reply not usable");
+      } catch (e: any) { note("Llama " + String(e.message).slice(0, 40)); }
+    }
+    return [l, null];
+  };
+  const out: Record<string, Tr> = {};
+  for (const [l, r] of await Promise.all(langs.map(one))) if (r) out[l] = r; else ev(job, `${LANG[l].name} translation failed (${(errs[l] || []).join("; ").slice(0, 140)})`);
   const got = Object.keys(out); if (!got.length) { ev(job, "No translations this time"); return; }
   job.tr = out; job.dubs = Object.fromEntries(got.filter(l => LANG[l].kokoro).map(l => [l, LANG[l].kokoro!]));
   ev(job, `Translated to ${got.map(l => LANG[l].name).join(", ")}; audio files for ${Object.keys(job.dubs).map(l => LANG[l].name).join(", ") || "none"}`);
