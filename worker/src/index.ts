@@ -2,21 +2,22 @@
 import RENDER_PY from "../../kaggle/render.py";
 import { buildSrt } from "./srt";
 import { mintRunToken, validRunToken } from "./runtoken";
+import { verifyGithubOidc, fetchGithubJwks } from "./ghoidc";
 
 interface Env {
   KV: KVNamespace; AI: any;
   NICHE: string; KAGGLE_USERNAME: string; KAGGLE_KERNEL_SLUG: string; WORKER_URL: string;
   IG_USER_ID: string; FB_PAGE_ID: string; TG_CHAT_ID: string; TG_ADMIN_ID: string;
   GEMINI_API_KEY: string; KAGGLE_KEY: string; JOB_TOKEN: string; TG_BOT_TOKEN: string;
-  LANGS?: string; META_TOKEN: string; YT_CLIENT_ID: string; YT_CLIENT_SECRET: string; YT_REFRESH_TOKEN: string;
+  LANGS?: string; GH_TOKEN?: string; GH_REPO?: string; META_TOKEN: string; YT_CLIENT_ID: string; YT_CLIENT_SECRET: string; YT_REFRESH_TOKEN: string;
 }
-type Job = { id: string; source?: string; tr?: Record<string, { title: string; hook: string; caption: string; narrations: string[] }>; dubs?: Record<string, { lang: string; voice: string }>; timings?: number[][]; audioLangs?: string[]; i18n?: Record<string, string>; dubsSent?: boolean; topic?: string; genAt?: number; tries?: number; events?: { t: number; m: string }[]; progress?: { step: string; done: number; total: number; t: number }; status: "writing" | "uploading" | "pending" | "rendering" | "review" | "publishing" | "rejected" | "published" | "failed"; title: string;
+type Job = { id: string; source?: string; ghAt?: number; tr?: Record<string, { title: string; hook: string; caption: string; narrations: string[] }>; dubs?: Record<string, { lang: string; voice: string }>; timings?: number[][]; audioLangs?: string[]; i18n?: Record<string, string>; dubsSent?: boolean; topic?: string; genAt?: number; tries?: number; events?: { t: number; m: string }[]; progress?: { step: string; done: number; total: number; t: number }; status: "writing" | "uploading" | "pending" | "rendering" | "review" | "publishing" | "rejected" | "published" | "failed"; title: string;
   createdAt?: number; claimedAt?: number; attempts?: number; caption: string; hashtags: string[]; hook?: string; gen?: string; words?: number; keywords?: string[]; yt_title?: string; yt_description?: string; scenes: { narration: string; visual_query: string }[]; results?: Record<string, string> };
 
 
 // ---------- 0. Shared helpers: config overrides, job storage, events, log ----------
-const CFG_KEYS = ["JOB_TOKEN", "GEMINI_API_KEY", "KAGGLE_KEY", "KAGGLE_USERNAME", "TG_BOT_TOKEN", "TG_CHAT_ID", "TG_ADMIN_ID", "META_TOKEN", "FB_PAGE_ID", "IG_USER_ID", "YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN", "AUTO_PUBLISH_HOURS", "NICHE", "LANGS"];
-const SECRET_CFG = new Set(["JOB_TOKEN", "GEMINI_API_KEY", "KAGGLE_KEY", "TG_BOT_TOKEN", "META_TOKEN", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN"]);
+const CFG_KEYS = ["JOB_TOKEN", "GEMINI_API_KEY", "KAGGLE_KEY", "KAGGLE_USERNAME", "TG_BOT_TOKEN", "TG_CHAT_ID", "TG_ADMIN_ID", "META_TOKEN", "FB_PAGE_ID", "IG_USER_ID", "YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN", "AUTO_PUBLISH_HOURS", "NICHE", "LANGS", "GH_TOKEN", "GH_REPO"];
+const SECRET_CFG = new Set(["GH_TOKEN", "JOB_TOKEN", "GEMINI_API_KEY", "KAGGLE_KEY", "TG_BOT_TOKEN", "META_TOKEN", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN"]);
 async function applyCfg(env: Env): Promise<Env> {
   try {
     const o = JSON.parse((await env.KV.get("cfg", { cacheTtl: 30 })) || "{}") as Record<string, unknown>;
@@ -133,6 +134,14 @@ async function translateJob(env: Env, job: Job): Promise<void> {
   const got = Object.keys(out); if (!got.length) { ev(job, "No translations this time"); return; }
   job.tr = out; job.dubs = Object.fromEntries(got.filter(l => LANG[l].kokoro).map(l => [l, LANG[l].kokoro!]));
   ev(job, `Translated to ${got.map(l => LANG[l].name).join(", ")}; audio files for ${Object.keys(job.dubs).map(l => LANG[l].name).join(", ") || "none"}`);
+}
+
+// ---------- 1c. Backup renderer on GitHub Actions (used when Kaggle leaves a job waiting) ----------
+async function dispatchGh(env: Env): Promise<void> {
+  const r = await fetch(`https://api.github.com/repos/${env.GH_REPO}/actions/workflows/render.yml/dispatches`, { method: "POST",
+    headers: { Authorization: `Bearer ${env.GH_TOKEN}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "tfk-studio-worker", "content-type": "application/json" },
+    body: JSON.stringify({ ref: "main" }) });
+  if (r.status !== 204) throw new Error(`GitHub ${r.status}: ${(await r.text()).slice(0, 160)}`);
 }
 
 // ---------- 2. Trigger Kaggle kernel (re-push = new run) ----------
@@ -334,6 +343,11 @@ async function autoPublish(env: Env) {
       if ((j.tries || 0) >= 1 || Date.now() - (j.createdAt || 0) > 30 * 60e3) { j.status = "failed"; ev(j, "The script could not be written in time"); await saveJob(env, j); continue; }
       j.tries = 1; ev(j, "Script not finished; retrying in the background"); await runGenerate(env, j); break;
     }
+    if (j.status === "pending" && !j.ghAt && !j.attempts && env.GH_TOKEN && env.GH_REPO && Date.now() - ((j.events || []).slice(-1)[0]?.t || j.createdAt || 0) > 10 * 60e3 && Date.now() - (j.createdAt || 0) < 5 * 3600e3) {
+      j.ghAt = Date.now(); ev(j, "Kaggle has not started this in 10 minutes; starting the backup renderer on GitHub");
+      try { await dispatchGh(env); } catch (e: any) { ev(j, "Backup renderer could not start: " + String(e.message).slice(0, 150)); await notifyAdmin(env, `\u26a0\ufe0f Backup renderer could not start for "${j.title}": ${String(e.message).slice(0, 200)}`, {}, "warn").catch(() => {}); }
+      await saveJob(env, j); break;
+    }
     if (j.status === "publishing" && Date.now() - ((j.events || []).slice(-1)[0]?.t || j.createdAt || 0) > 4 * 60e3) { // resume an interrupted publish
       const todo = PLATFORMS.filter(pf => configured(env, pf) && !String(j.results?.[pf] || "").startsWith("ok:"));
       await notifyAdmin(env, `Resuming interrupted publish of "${j.title}" (${todo.join(", ") || "nothing left"}).`);
@@ -478,7 +492,7 @@ async function apiState(env: Env) {
     log: (log ? JSON.parse(log) : []).slice(-80).reverse(),
     alerts: computeAlerts(env, jobs, hl, st, dismissed ? JSON.parse(dismissed) : []),
     platforms: Object.fromEntries(PLATFORMS.map(p => [p, configured(env, p)])),
-    settings: { autoPublishHours: Number((env as any).AUTO_PUBLISH_HOURS || 0), niche: env.NICHE, crons: { videos: "06:00, 12:00, 18:00 UTC", health: "03:30 UTC daily", stats: "every 6 hours", autopublish: "every 30 minutes" }, overridden: Object.keys(cfgRaw ? JSON.parse(cfgRaw) : {}) },
+    settings: { autoPublishHours: Number((env as any).AUTO_PUBLISH_HOURS || 0), niche: env.NICHE, crons: { videos: "06:00, 12:00, 18:00 UTC", health: "03:30 UTC daily", stats: "every 6 hours", autopublish: "every 10 minutes" }, overridden: Object.keys(cfgRaw ? JSON.parse(cfgRaw) : {}) },
   };
 }
 
@@ -495,6 +509,7 @@ async function testTarget(env: Env, target: string): Promise<{ ok: boolean; deta
     if (target === "telegram") { const m = await (await tg(env, "getMe", {})).json() as any; return m.ok ? { ok: true, detail: "Bot @" + m.result.username } : { ok: false, detail: String(m.description) }; }
     if (target === "gemini") { const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", { headers: { "x-goog-api-key": env.GEMINI_API_KEY } }); return r.ok ? { ok: true, detail: "Key accepted" } : { ok: false, detail: "HTTP " + r.status }; }
     if (target === "kaggle") { const r = await fetch(`https://www.kaggle.com/api/v1/kernels/status?userName=${enc(env.KAGGLE_USERNAME)}&kernelSlug=${enc(env.KAGGLE_KERNEL_SLUG)}`, { headers: { Authorization: env.KAGGLE_KEY.startsWith("KGAT_") ? `Bearer ${env.KAGGLE_KEY}` : "Basic " + btoa(`${env.KAGGLE_USERNAME}:${env.KAGGLE_KEY}`) } }); const t = await r.text(); return r.ok ? { ok: true, detail: "Renderer status: " + t.slice(0, 120) } : { ok: false, detail: "HTTP " + r.status }; }
+    if (target === "github") { if (!env.GH_TOKEN || !env.GH_REPO) return { ok: false, detail: "Set the GitHub token and repository first" }; const r = await fetch(`https://api.github.com/repos/${env.GH_REPO}/actions/workflows/render.yml`, { headers: { Authorization: `Bearer ${env.GH_TOKEN}`, accept: "application/vnd.github+json", "user-agent": "tfk-studio-worker" } }); return r.ok ? { ok: true, detail: "Can reach the backup render workflow in " + env.GH_REPO } : { ok: false, detail: "GitHub answered " + r.status + (r.status === 404 ? " (check the repository name, the token's access, and that render.yml is on main)" : "") }; }
     return { ok: false, detail: "unknown target" };
   } catch (e: any) { return { ok: false, detail: String(e.message || e).slice(0, 200) }; }
 }
@@ -593,7 +608,7 @@ export default {
     const env = await applyCfg(env0);
     const run = async () => {
       if (e.cron === "30 3 * * *") await healthCheck(env);
-      else if (e.cron === "*/30 * * * *") await autoPublish(env);
+      else if (e.cron === "*/10 * * * *") await autoPublish(env);
       else if (e.cron === "15 */6 * * *") await collectStats(env);
       else await startPipeline(env);
     };
@@ -612,6 +627,12 @@ export default {
     if (v) { const b = await env.KV.get(`video:${v[1]}`, "arrayBuffer"); return b ? new Response(b, { headers: { "content-type": "video/mp4", "content-length": String(b.byteLength) } }) : new Response("gone", { status: 404 }); }
     const au = u.pathname.match(/^\/a\/(\w+)\.(\w+)\.m4a$/);
     if (au) { const b = await env.KV.get(`audio:${au[1]}:${au[2]}`, "arrayBuffer"); return b ? new Response(b, { headers: { "content-type": "audio/mp4", "content-length": String(b.byteLength) } }) : new Response("gone", { status: 404 }); }
+    if (u.pathname === "/gh/token" && req.method === "POST") {
+      if (!env.GH_REPO || !env.JOB_TOKEN) return new Response("backup renderer not configured", { status: 503 });
+      const v = await verifyGithubOidc((req.headers.get("authorization") || "").replace(/^Bearer /, ""), { audience: env.WORKER_URL, repo: env.GH_REPO, workflow: "render.yml" }, fetchGithubJwks);
+      if (!v.ok) return new Response("forbidden: " + v.why, { status: 403 });
+      return Response.json({ token: await mintRunToken(env.JOB_TOKEN, 2 * 3600) });
+    }
     if (u.pathname === "/tg" && req.method === "POST") {
       if (!env.JOB_TOKEN || req.headers.get("x-telegram-bot-api-secret-token") !== env.JOB_TOKEN) return new Response("forbidden", { status: 403 });
       try { await handleTelegramUpdate(env, await req.json()); } catch (e) { console.log("tg update error", String(e)); }

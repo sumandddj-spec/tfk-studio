@@ -16,11 +16,13 @@ try:  # high-quality local voice (kokoro-onnx works on Python 3.13); any failure
     print("kokoro ready")
 except Exception as e:
     print("kokoro unavailable, using edge-tts:", repr(e)[:200])
-from kaggle_secrets import UserSecretsClient
 INJ_URL, INJ_TOKEN = "__WORKER_URL__", "__RUN_TOKEN__"  # filled in by the Worker at push time (one-run token)
 if INJ_TOKEN.startswith("rt_"):
     WORKER, TOKEN = INJ_URL, INJ_TOKEN
+elif os.environ.get("RUN_TOKEN", "").startswith("rt_"):  # GitHub Actions backup renderer
+    WORKER, TOKEN = os.environ["WORKER_URL"], os.environ["RUN_TOKEN"]
 else:  # manual runs: fall back to Kaggle notebook secrets
+    from kaggle_secrets import UserSecretsClient
     S = UserSecretsClient()
     WORKER, TOKEN = (S.get_secret(k) for k in ("WORKER_URL", "JOB_TOKEN"))
 H = {"Authorization": f"Bearer {TOKEN}"}

@@ -60,3 +60,7 @@ Set `LANGS` (Settings page, e.g. `hi,bn,es`, max 4). For every automatic video t
 - sends you the audio files on Telegram with a link to YouTube Studio. Adding a file as a switchable **audio track** is a manual step in Studio (no API for it).
 
 Needs the `youtube.force-ssl` Google permission: re-run `tools/yt_auth.py` once. YouTube quota: about 2,850 units per video with 3 languages (10,000 per day). Instagram and Telegram stay English.
+
+## Backup renderer (GitHub Actions)
+
+Kaggle's free queue sometimes leaves a render waiting for hours. The 10-minute cron (`autoPublish`) notices a `pending` job that nobody has claimed for 10 minutes and starts `.github/workflows/render.yml` through the GitHub API (`GH_TOKEN`, a fine-grained token with Actions read/write on this repo; `GH_REPO` = `owner/name`). The workflow runs the same `kaggle/render.py`, and authenticates with GitHub's OIDC identity token: the Worker verifies it (`worker/src/ghoidc.ts`: signature, repository, branch main, event workflow_dispatch, workflow file) at `POST /gh/token` and returns a 2-hour signed run token. No secret is stored in GitHub. If Kaggle starts later it finds no job and exits. After renaming the GitHub account, update `GH_REPO` (Settings page or `wrangler.toml`).

@@ -1,0 +1,41 @@
+name: Render video (backup)
+
+# Started by the Worker only when Kaggle has not picked up a video for 10 minutes.
+# It proves who it is with GitHub's built-in identity token, so no secret is stored in this repository.
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: render-backup
+  cancel-in-progress: false
+
+env:
+  WORKER_URL: https://faceless-video.faceless-video.workers.dev
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          pip install -q requests
+      - name: Get a render pass from the Worker
+        run: |
+          AUD=$(printf %s "$WORKER_URL" | jq -sRr @uri)
+          OIDC=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUD" | jq -r .value)
+          TOKEN=$(curl -fsS -X POST -H "Authorization: Bearer $OIDC" "$WORKER_URL/gh/token" | jq -r .token)
+          echo "::add-mask::$TOKEN"
+          echo "RUN_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+      - name: Render and hand over for review
+        run: python kaggle/render.py
