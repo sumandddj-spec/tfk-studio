@@ -12,7 +12,7 @@ interface Env {
   GEMINI_API_KEY: string; KAGGLE_KEY: string; JOB_TOKEN: string; TG_BOT_TOKEN: string;
   LANGS?: string; GH_TOKEN?: string; GH_REPO?: string; META_TOKEN: string; YT_CLIENT_ID: string; YT_CLIENT_SECRET: string; YT_REFRESH_TOKEN: string;
 }
-type Job = { id: string; source?: string; ghAt?: number; ghErrAt?: number; tr?: Record<string, { title: string; hook: string; caption: string; narrations: string[] }>; dubs?: Record<string, { lang: string; voice: string }>; timings?: number[][]; audioLangs?: string[]; i18n?: Record<string, string>; dubsSent?: boolean; topic?: string; genAt?: number; tries?: number; events?: { t: number; m: string }[]; progress?: { step: string; done: number; total: number; t: number }; status: "writing" | "uploading" | "pending" | "rendering" | "review" | "publishing" | "rejected" | "published" | "failed"; title: string;
+type Job = { id: string; source?: string; ghAt?: number; ghErrAt?: number; kgAt?: number; tr?: Record<string, { title: string; hook: string; caption: string; narrations: string[] }>; dubs?: Record<string, { lang: string; voice: string }>; timings?: number[][]; audioLangs?: string[]; i18n?: Record<string, string>; dubsSent?: boolean; topic?: string; genAt?: number; tries?: number; events?: { t: number; m: string }[]; progress?: { step: string; done: number; total: number; t: number }; status: "writing" | "uploading" | "pending" | "rendering" | "review" | "publishing" | "rejected" | "published" | "failed"; title: string;
   createdAt?: number; claimedAt?: number; attempts?: number; caption: string; hashtags: string[]; hook?: string; gen?: string; words?: number; keywords?: string[]; yt_title?: string; yt_description?: string; scenes: { narration: string; visual_query: string }[]; results?: Record<string, string> };
 
 
@@ -189,6 +189,16 @@ async function pushKaggle(env: Env) {
   if (!r.ok || /"error"/.test(body) && !/"error":\s*""/.test(body)) throw new Error(`Kaggle push: ${body}`);
 }
 
+// Starts a renderer for the waiting job. GitHub Actions is the main one (about 3 minutes, no queue); Kaggle is used when GitHub is not
+// set up or refuses, and also as the backup if GitHub has not picked the job up after 10 minutes (see the janitor).
+async function startRenderer(env: Env, job: Job): Promise<string> {
+  if (env.GH_TOKEN && env.GH_REPO) {
+    try { await dispatchGh(env); job.ghAt = Date.now(); ev(job, "GitHub renderer started"); return "GitHub"; }
+    catch (e: any) { job.ghErrAt = Date.now(); ev(job, "GitHub could not start, using Kaggle instead: " + String(e.message).slice(0, 120)); }
+  }
+  await pushKaggle(env); job.kgAt = Date.now(); ev(job, "Kaggle renderer started"); return "Kaggle";
+}
+
 async function startPipeline(env: Env, stub?: Job, topic?: string) {
   const job = await generateJob(env, topic);
   await translateJob(env, job).catch(e => ev(job, "Translation skipped: " + String(e.message).slice(0, 100)));
@@ -196,8 +206,8 @@ async function startPipeline(env: Env, stub?: Job, topic?: string) {
   ev(job, "Queued for rendering");
   await saveJob(env, job);
   await env.KV.put("queue:pending", job.id);
-  try { await pushKaggle(env); ev(job, "Kaggle renderer started"); await saveJob(env, job); }
-  catch (e: any) { ev(job, "Kaggle start failed: " + String(e.message).slice(0, 200)); job.status = "failed"; await saveJob(env, job); await notifyAdmin(env, `Could not start Kaggle for "${job.title}": ${String(e.message).slice(0, 300)}`, {}, "error"); throw e; }
+  try { await startRenderer(env, job); await saveJob(env, job); }
+  catch (e: any) { ev(job, "Could not start a renderer: " + String(e.message).slice(0, 200)); job.status = "failed"; await saveJob(env, job); await notifyAdmin(env, `Could not start a renderer for "${job.title}": ${String(e.message).slice(0, 300)}`, {}, "error"); throw e; }
   return job;
 }
 
@@ -372,10 +382,18 @@ async function autoPublish(env: Env) {
       if ((j.tries || 0) >= 1 || Date.now() - (j.createdAt || 0) > 30 * 60e3) { j.status = "failed"; ev(j, "The script could not be written in time"); await saveJob(env, j); continue; }
       j.tries = 1; ev(j, "Script not finished; retrying in the background"); await runGenerate(env, j); break;
     }
-    if (j.status === "pending" && !j.ghAt && (!j.ghErrAt || Date.now() - j.ghErrAt > 30 * 60e3) && !j.attempts && env.GH_TOKEN && env.GH_REPO && Date.now() - ((j.events || []).slice(-1)[0]?.t || j.createdAt || 0) > 10 * 60e3 && Date.now() - (j.createdAt || 0) < 5 * 3600e3) {
-      ev(j, "Kaggle has not started this in 10 minutes; starting the backup renderer on GitHub");
-      try { await dispatchGh(env); j.ghAt = Date.now(); } catch (e: any) { j.ghErrAt = Date.now(); ev(j, "Backup renderer could not start (will retry in 30 min): " + String(e.message).slice(0, 150)); await notifyAdmin(env, `\u26a0\ufe0f Backup renderer could not start for "${j.title}": ${String(e.message).slice(0, 200)}`, {}, "warn").catch(() => {}); }
-      await saveJob(env, j); break;
+    const idle = Date.now() - ((j.events || []).slice(-1)[0]?.t || j.createdAt || 0) > 10 * 60e3, fresh = Date.now() - (j.createdAt || 0) < 5 * 3600e3;
+    if (j.status === "pending" && !j.attempts && !j.kgAt && idle && fresh) { // the main renderer has not picked the job up: start the other one
+      if (j.ghAt) { // GitHub was tried first, so Kaggle is the backup
+        ev(j, "GitHub has not started this in 10 minutes; starting the backup renderer on Kaggle");
+        try { await pushKaggle(env); j.kgAt = Date.now(); } catch (e: any) { j.kgAt = Date.now(); ev(j, "Backup renderer on Kaggle could not start: " + String(e.message).slice(0, 150)); }
+        await saveJob(env, j); break;
+      }
+      if (env.GH_TOKEN && env.GH_REPO && (!j.ghErrAt || Date.now() - j.ghErrAt > 30 * 60e3)) { // Kaggle was tried first, so GitHub is the backup
+        ev(j, "Kaggle has not started this in 10 minutes; starting the renderer on GitHub");
+        try { await dispatchGh(env); j.ghAt = Date.now(); } catch (e: any) { j.ghErrAt = Date.now(); ev(j, "GitHub renderer could not start (will retry in 30 min): " + String(e.message).slice(0, 150)); await notifyAdmin(env, `\u26a0\ufe0f Backup renderer could not start for "${j.title}": ${String(e.message).slice(0, 200)}`, {}, "warn").catch(() => {}); }
+        await saveJob(env, j); break;
+      }
     }
     if (j.status === "publishing" && Date.now() - ((j.events || []).slice(-1)[0]?.t || j.createdAt || 0) > 4 * 60e3) { // resume an interrupted publish
       const todo = PLATFORMS.filter(pf => configured(env, pf) && !String(j.results?.[pf] || "").startsWith("ok:"));
@@ -528,7 +546,7 @@ async function apiState(env: Env) {
 async function requeueJob(env: Env, id: string) {
   const job = JSON.parse((await env.KV.get(`job:${id}`)) || "null") as Job | null; if (!job) throw new Error("no job");
   job.status = "pending"; job.createdAt = Date.now(); job.attempts = 0; ev(job, "Retry requested"); await saveJob(env, job);
-  await env.KV.put("queue:pending", job.id); await pushKaggle(env); return job;
+  job.ghAt = undefined; job.kgAt = undefined; job.ghErrAt = undefined; await env.KV.put("queue:pending", job.id); await startRenderer(env, job); await saveJob(env, job); return job;
 }
 
 async function testTarget(env: Env, target: string): Promise<{ ok: boolean; detail: string }> {
