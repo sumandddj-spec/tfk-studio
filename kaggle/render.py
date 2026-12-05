@@ -27,7 +27,7 @@ H = {"Authorization": f"Bearer {TOKEN}"}
 VOICE, W, HT = "en-US-AndrewMultilingualNeural", 1080, 1920
 
 import time
-for _ in range(16):  # KV is eventually consistent; wait up to ~4 min for the job to appear
+for _ in range(24):  # KV is eventually consistent; wait up to ~6 min for the job to appear
     r = requests.get(f"{WORKER}/job/next", headers=H)
     if r.status_code == 200: break
     print("no job yet, retrying", r.status_code); time.sleep(15)

@@ -1,6 +1,7 @@
 // @ts-ignore bundled as text via wrangler [[rules]]
 import RENDER_PY from "../../kaggle/render.py";
 import { buildSrt } from "./srt";
+import { mintRunToken, validRunToken } from "./runtoken";
 
 interface Env {
   KV: KVNamespace; AI: any;
@@ -136,8 +137,7 @@ async function translateJob(env: Env, job: Job): Promise<void> {
 
 // ---------- 2. Trigger Kaggle kernel (re-push = new run) ----------
 async function pushKaggle(env: Env) {
-  const runTok = "rt_" + crypto.randomUUID().replace(/-/g, "");
-  await env.KV.put(`run:${runTok}`, "1", { expirationTtl: 3 * 3600 });
+  const runTok = await mintRunToken(env.JOB_TOKEN); // signed pass, valid 3 hours, verified without any KV lookup
   const r = await fetch("https://www.kaggle.com/api/v1/kernels/push", {
     method: "POST",
     headers: { Authorization: env.KAGGLE_KEY.startsWith("KGAT_") ? `Bearer ${env.KAGGLE_KEY}` : "Basic " + btoa(`${env.KAGGLE_USERNAME}:${env.KAGGLE_KEY}`), "content-type": "application/json" },
@@ -584,7 +584,7 @@ const RUN_PATHS = /^\/(job\/next|image|upload\/\w+(\/meta|\/audio\/\w+)?|fail\/\
 async function authLevel(req: Request, env: Env, path: string): Promise<"admin" | "run" | null> {
   const b = (req.headers.get("authorization") || "").replace(/^Bearer /, "");
   if (env.JOB_TOKEN && b === env.JOB_TOKEN) return "admin";
-  if (b.startsWith("rt_") && RUN_PATHS.test(path) && await env.KV.get(`run:${b}`)) return "run";
+  if (b.startsWith("rt_") && RUN_PATHS.test(path) && (await validRunToken(env.JOB_TOKEN, b) || await env.KV.get(`run:${b}`))) return "run";
   return null;
 }
 
