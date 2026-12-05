@@ -11,7 +11,7 @@ interface Env {
   GEMINI_API_KEY: string; KAGGLE_KEY: string; JOB_TOKEN: string; TG_BOT_TOKEN: string;
   LANGS?: string; GH_TOKEN?: string; GH_REPO?: string; META_TOKEN: string; YT_CLIENT_ID: string; YT_CLIENT_SECRET: string; YT_REFRESH_TOKEN: string;
 }
-type Job = { id: string; source?: string; ghAt?: number; tr?: Record<string, { title: string; hook: string; caption: string; narrations: string[] }>; dubs?: Record<string, { lang: string; voice: string }>; timings?: number[][]; audioLangs?: string[]; i18n?: Record<string, string>; dubsSent?: boolean; topic?: string; genAt?: number; tries?: number; events?: { t: number; m: string }[]; progress?: { step: string; done: number; total: number; t: number }; status: "writing" | "uploading" | "pending" | "rendering" | "review" | "publishing" | "rejected" | "published" | "failed"; title: string;
+type Job = { id: string; source?: string; ghAt?: number; ghErrAt?: number; tr?: Record<string, { title: string; hook: string; caption: string; narrations: string[] }>; dubs?: Record<string, { lang: string; voice: string }>; timings?: number[][]; audioLangs?: string[]; i18n?: Record<string, string>; dubsSent?: boolean; topic?: string; genAt?: number; tries?: number; events?: { t: number; m: string }[]; progress?: { step: string; done: number; total: number; t: number }; status: "writing" | "uploading" | "pending" | "rendering" | "review" | "publishing" | "rejected" | "published" | "failed"; title: string;
   createdAt?: number; claimedAt?: number; attempts?: number; caption: string; hashtags: string[]; hook?: string; gen?: string; words?: number; keywords?: string[]; yt_title?: string; yt_description?: string; scenes: { narration: string; visual_query: string }[]; results?: Record<string, string> };
 
 
@@ -343,9 +343,9 @@ async function autoPublish(env: Env) {
       if ((j.tries || 0) >= 1 || Date.now() - (j.createdAt || 0) > 30 * 60e3) { j.status = "failed"; ev(j, "The script could not be written in time"); await saveJob(env, j); continue; }
       j.tries = 1; ev(j, "Script not finished; retrying in the background"); await runGenerate(env, j); break;
     }
-    if (j.status === "pending" && !j.ghAt && !j.attempts && env.GH_TOKEN && env.GH_REPO && Date.now() - ((j.events || []).slice(-1)[0]?.t || j.createdAt || 0) > 10 * 60e3 && Date.now() - (j.createdAt || 0) < 5 * 3600e3) {
-      j.ghAt = Date.now(); ev(j, "Kaggle has not started this in 10 minutes; starting the backup renderer on GitHub");
-      try { await dispatchGh(env); } catch (e: any) { ev(j, "Backup renderer could not start: " + String(e.message).slice(0, 150)); await notifyAdmin(env, `\u26a0\ufe0f Backup renderer could not start for "${j.title}": ${String(e.message).slice(0, 200)}`, {}, "warn").catch(() => {}); }
+    if (j.status === "pending" && !j.ghAt && (!j.ghErrAt || Date.now() - j.ghErrAt > 30 * 60e3) && !j.attempts && env.GH_TOKEN && env.GH_REPO && Date.now() - ((j.events || []).slice(-1)[0]?.t || j.createdAt || 0) > 10 * 60e3 && Date.now() - (j.createdAt || 0) < 5 * 3600e3) {
+      ev(j, "Kaggle has not started this in 10 minutes; starting the backup renderer on GitHub");
+      try { await dispatchGh(env); j.ghAt = Date.now(); } catch (e: any) { j.ghErrAt = Date.now(); ev(j, "Backup renderer could not start (will retry in 30 min): " + String(e.message).slice(0, 150)); await notifyAdmin(env, `\u26a0\ufe0f Backup renderer could not start for "${j.title}": ${String(e.message).slice(0, 200)}`, {}, "warn").catch(() => {}); }
       await saveJob(env, j); break;
     }
     if (j.status === "publishing" && Date.now() - ((j.events || []).slice(-1)[0]?.t || j.createdAt || 0) > 4 * 60e3) { // resume an interrupted publish
