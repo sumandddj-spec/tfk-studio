@@ -117,7 +117,7 @@ async function geminiText(env: Env, prompt: string, ms = 45000, json = true): Pr
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 // Translates title, hook, caption and every narration, one language at a time and all languages in parallel.
-// Each language gets up to two Gemini tries and two Llama tries (Llama only for languages it handles); replies are plain labelled
+// Each language gets up to two Gemini tries, two Llama tries (only for languages it handles) and a final pass through Cloudflare's translation model; replies are plain labelled
 // lines, parsed leniently. Never throws: a language that still fails is simply left out for this video.
 async function translateJob(env: Env, job: Job): Promise<void> {
   const langs = chosenLangs(env); if (!langs.length || !job.scenes?.length) return;
@@ -150,6 +150,12 @@ ${job.scenes.map((x, i) => `${i + 1}: ${String(x.narration).replace(/\s*\n+\s*/g
         const r = parseTranslation(String(o.choices?.[0]?.message?.content ?? o.response ?? ""), l, n); if (r) return [l, clean(r)]; note("Llama reply not usable");
       } catch (e: any) { note("Llama " + String(e.message).slice(0, 40)); }
     }
+    // Last resort for any language: Cloudflare's own translation model, line by line (plainer wording, but it covers Bengali and needs no Gemini).
+    try {
+      const tx = async (text: string) => { const o: any = await env.AI.run("@cf/meta/m2m100-1.2b", { text: String(text).slice(0, 600), source_lang: "en", target_lang: l }); const t = String(o.translated_text ?? "").trim(); if (!t) throw new Error("empty"); return t; };
+      const [title, hook, caption, ...narrations] = await Promise.all([job.title, "", job.caption || "", ...job.scenes!.map(x => x.narration)].map((x, i) => (i === 1 ? Promise.resolve("") : tx(x))));
+      return [l, clean({ title, hook, caption, narrations })];
+    } catch (e: any) { note("m2m " + String(e.message).slice(0, 40)); }
     return [l, null];
   };
   const out: Record<string, Tr> = {};
