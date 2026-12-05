@@ -229,7 +229,17 @@ const tg = async (env: Env, method: string, body: object) =>
   fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
 async function pubTelegram(env: Env, job: Job, url: string) {
-  const r = await tg(env, "sendVideo", { chat_id: env.TG_CHAT_ID, video: url, caption: `${job.title}\n\n${job.caption}`.slice(0, 1024), supports_streaming: true });
+  const caption = `${job.title}\n\n${job.caption}`.slice(0, 1024);
+  // Upload the file itself: asking Telegram to fetch the URL failed when YouTube, Facebook and Instagram were fetching it at the same moment.
+  const bytes = await env.KV.get(`video:${job.id}`, "arrayBuffer");
+  if (bytes) {
+    const fd = new FormData(); fd.append("chat_id", String(env.TG_CHAT_ID)); fd.append("caption", caption); fd.append("supports_streaming", "true");
+    fd.append("video", new Blob([bytes], { type: "video/mp4" }), `${job.id}.mp4`);
+    const r = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendVideo`, { method: "POST", body: fd });
+    if (r.ok) return "ok";
+    ev(job, "Telegram upload refused, trying the link instead: " + (await r.text()).slice(0, 120));
+  }
+  const r = await tg(env, "sendVideo", { chat_id: env.TG_CHAT_ID, video: url, caption, supports_streaming: true });
   if (!r.ok) throw new Error(await r.text()); return "ok";
 }
 async function pubFacebook(env: Env, job: Job, url: string) {
