@@ -1,6 +1,6 @@
 """Runs inside a Kaggle notebook (script kernel, internet ON).
 Kaggle Secrets needed: WORKER_URL, JOB_TOKEN."""
-import subprocess, sys, os, json, glob, asyncio, requests
+import random, subprocess, sys, os, json, glob, asyncio, requests
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "edge-tts"], check=True)
 import edge_tts
 KOKORO = None
@@ -97,20 +97,49 @@ async def tts(text, out, sub):
 
 STYLE = "Friendly colorful cartoon illustration, bright cheerful colors, soft rounded shapes, simple background, no text, no words, no letters: "
 
-def clip(query, out, seconds):
-    img = out + ".jpg"
+CF_OUT = False  # set once Cloudflare reports the daily free image allowance is used up, so later scenes skip straight to the backup
+
+def cf_image(prompt, img):
+    global CF_OUT
     err = ""
-    for attempt in range(4):
+    for attempt in range(2 if not CF_OUT else 0):
         try:
-            x = requests.post(f"{WORKER}/image", headers=H, json={"prompt": STYLE + query}, timeout=120)
+            x = requests.post(f"{WORKER}/image", headers=H, json={"prompt": prompt}, timeout=120)
             if x.status_code == 200 and len(x.content) > 1000:
-                open(img, "wb").write(x.content); break
+                open(img, "wb").write(x.content); return ""
             err = f"HTTP {x.status_code}: {x.text[:200]}"
+            if "4006" in x.text or "daily free" in x.text: CF_OUT = True; break
         except Exception as e:
             err = repr(e)[:200]
         time.sleep(3 + attempt * 4)
-    else:  # never publish a video with blank scenes: fail the job so the dashboard and Telegram say why
-        raise RuntimeError("Could not generate the scene picture (the free daily AI image allowance may be used up; it resets at 00:00 UTC). Last error: " + err)
+    return err or "Cloudflare allowance used up"
+
+def backup_image(prompt, img):
+    # Free backup picture service (no key). It stamps a small logo in the bottom corner, so crop that strip off.
+    import urllib.parse
+    err = ""
+    for attempt in range(3):
+        try:
+            x = requests.get("https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt[:600]),
+                             params={"width": 768, "height": 768, "nologo": "true", "model": "flux", "seed": random.randint(1, 10**6)}, timeout=120)
+            if x.status_code == 200 and len(x.content) > 1000 and x.headers.get("content-type", "").startswith("image"):
+                open(img + ".raw", "wb").write(x.content)
+                sh("ffmpeg", "-y", "-i", img + ".raw", "-vf", "crop=in_w-48:in_h-48:24:0", "-q:v", "2", img)
+                return ""
+            err = f"HTTP {x.status_code}"
+        except Exception as e:
+            err = repr(e)[:200]
+        time.sleep(4 + attempt * 6)
+    return err
+
+def clip(query, out, seconds):
+    img = out + ".jpg"
+    prompt = STYLE + query
+    e1 = cf_image(prompt, img)
+    if e1:
+        e2 = backup_image(prompt, img)
+        if e2:  # never publish a video with blank scenes: fail the job so the dashboard and Telegram say why
+            raise RuntimeError("Could not generate the scene picture. Cloudflare: " + e1 + " | backup: " + e2)
     n = int(seconds * 30) + 1
     fc = (f"[0:v]split[a][b];[a]scale={W}:{HT}:force_original_aspect_ratio=increase,crop={W}:{HT},boxblur=40[bg];"
           f"[b]scale=2160:2160,zoompan=z='min(zoom+0.0006,1.2)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={n}:s={W}x{W}:fps=30[fg];"
