@@ -118,7 +118,7 @@ def backup_image(prompt, img):
     # Free backup picture service (no key). It stamps a small logo in the bottom corner, so crop that strip off.
     import urllib.parse
     err = ""
-    for attempt in range(3):
+    for attempt in range(4):
         try:
             x = requests.get("https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt[:600]),
                              params={"width": 768, "height": 768, "nologo": "true", "model": "flux", "seed": random.randint(1, 10**6)}, timeout=120)
@@ -126,10 +126,11 @@ def backup_image(prompt, img):
                 open(img + ".raw", "wb").write(x.content)
                 sh("ffmpeg", "-y", "-i", img + ".raw", "-vf", "crop=in_w-48:in_h-48:24:0", "-q:v", "2", img)
                 return ""
-            err = f"HTTP {x.status_code}"
+            err = f"HTTP {x.status_code} {x.headers.get('content-type', '')} {x.text[:80]!r}"
         except Exception as e:
-            err = repr(e)[:200]
-        time.sleep(4 + attempt * 6)
+            err = repr(e)[:120]
+        print("backup image failed:", err, flush=True)
+        time.sleep(10 + attempt * 10)  # the free service rate-limits by IP; wait it out
     return err
 
 def clip(query, out, seconds):
@@ -139,7 +140,7 @@ def clip(query, out, seconds):
     if e1:
         e2 = backup_image(prompt, img)
         if e2:  # never publish a video with blank scenes: fail the job so the dashboard and Telegram say why
-            raise RuntimeError("Could not generate the scene picture. Cloudflare: " + e1 + " | backup: " + e2)
+            raise RuntimeError("Scene picture failed. Backup service: " + e2 + " | Cloudflare: " + e1[:60])
     n = int(seconds * 30) + 1
     fc = (f"[0:v]split[a][b];[a]scale={W}:{HT}:force_original_aspect_ratio=increase,crop={W}:{HT},boxblur=40[bg];"
           f"[b]scale=2160:2160,zoompan=z='min(zoom+0.0006,1.2)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={n}:s={W}x{W}:fps=30[fg];"
