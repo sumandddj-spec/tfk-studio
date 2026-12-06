@@ -18,7 +18,7 @@ type = "Text"
 globs = ["**/*.py"]
 
 [vars]
-LANGS = "hi,bn,es"
+LANGS = "hi,es"
 GH_REPO = "sumandddj-spec/tfk-studio"
 NICHE = "fun science, animals, space and nature facts for kids"
 KAGGLE_USERNAME = "ssumandey"

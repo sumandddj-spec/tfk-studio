@@ -1,6 +1,5 @@
 // @ts-ignore bundled as text via wrangler [[rules]]
 import RENDER_PY from "../../kaggle/render.py";
-import { buildSrt } from "./srt";
 import { parseTranslation, type Tr } from "./trparse";
 import { mintRunToken, validRunToken } from "./runtoken";
 import { verifyGithubOidc, fetchGithubJwks } from "./ghoidc";
@@ -120,7 +119,7 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 // Each language gets up to two Gemini tries, two Llama tries (only for languages it handles) and a final pass through Cloudflare's translation model; replies are plain labelled
 // lines, parsed leniently. Never throws: a language that still fails is simply left out for this video.
 async function translateJob(env: Env, job: Job): Promise<void> {
-  const langs = chosenLangs(env); if (!langs.length || !job.scenes?.length) return;
+  const langs = chosenLangs(env).filter(l => LANG[l].kokoro); if (!langs.length || !job.scenes?.length) return; // only languages that get a dubbed audio file are translated
   const n = job.scenes.length;
   const clean = (x: Tr): Tr => ({ title: x.title.slice(0, 90), hook: x.hook.slice(0, 40), caption: x.caption.slice(0, 400), narrations: x.narrations });
   const ask = (l: string) => `Translate this children's (ages 5-9) video script from English into ${LANG[l].name}. Keep the same warm spoken tone, and keep each narration about the same length as the English one because it has to fit the same time. Write the ${LANG[l].name} text in its normal script. The hook uses plain letters only, no emoji.
@@ -246,19 +245,7 @@ async function pubFacebook(env: Env, job: Job, url: string) {
   const r = await fetch(`https://graph.facebook.com/v21.0/${env.FB_PAGE_ID}/videos`, { method: "POST",
     body: new URLSearchParams({ file_url: url, title: job.title, description: `${job.caption}\n${job.hashtags.map(h => "#" + String(h).replace(/^#/, "")).join(" ")}`, access_token: env.META_TOKEN }) });
   const j = (await r.json()) as any; if (!r.ok) throw new Error(JSON.stringify(j));
-  try { job.i18n = { ...(job.i18n || {}), facebook: await fbCaptions(env, job, j.id) }; } catch (e: any) { job.i18n = { ...(job.i18n || {}), facebook: "ERR:" + String(e.message).slice(0, 200) }; }
   return j.id;
-}
-async function fbCaptions(env: Env, job: Job, id: string): Promise<string> {
-  const langs = Object.keys(job.tr || {}).filter(l => LANG[l]); if (!langs.length || !job.timings?.length) return "none";
-  await new Promise(r => setTimeout(r, 8000)); // let Facebook register the video first
-  const done: string[] = [], errs: string[] = [];
-  for (const l of langs) {
-    const fd = new FormData(); fd.append("captions_file", new Blob([buildSrt(job.tr![l].narrations, job.timings)], { type: "text/plain" }), `captions.${LANG[l].fb}.srt`); fd.append("access_token", env.META_TOKEN);
-    const r = await fetch(`https://graph.facebook.com/v21.0/${id}/captions`, { method: "POST", body: fd });
-    if (r.ok) done.push(l); else errs.push(`${l} ${r.status}: ${(await r.text()).slice(0, 100)}`);
-  }
-  return done.length ? `ok:subtitles ${done.join(",")}` + (errs.length ? `; errors: ${errs[0]}` : "") : "ERR:" + errs[0];
 }
 async function pubInstagram(env: Env, job: Job, url: string) {
   const c = await (await fetch(`https://graph.facebook.com/v21.0/${env.IG_USER_ID}/media`, { method: "POST",
@@ -276,25 +263,6 @@ async function pubInstagram(env: Env, job: Job, url: string) {
 const ytMeta = (job: Job) => ({
   title: `${(job.yt_title || job.title).slice(0, 88)} #Shorts`.slice(0, 100),
   description: `${job.yt_description || job.caption}\n\n${job.caption}\n\n${hashtagLine(job)} #Shorts` });
-// Adds translated titles/descriptions and subtitle tracks. Needs the youtube.force-ssl permission (re-run tools/yt_auth.py once).
-async function ytI18n(env: Env, job: Job, token: string, vid: string): Promise<string> {
-  const langs = Object.keys(job.tr || {}).filter(l => LANG[l]); if (!langs.length) return "none";
-  const m = ytMeta(job), auth = { Authorization: `Bearer ${token}` };
-  const localizations = Object.fromEntries(langs.map(l => [l, { title: `${job.tr![l].title.slice(0, 88)} #Shorts`.slice(0, 100), description: `${job.tr![l].caption}\n\n${hashtagLine(job)} #Shorts`.slice(0, 4500) }]));
-  const r = await fetch("https://www.googleapis.com/youtube/v3/videos?part=snippet,localizations", { method: "PUT", headers: { ...auth, "content-type": "application/json" },
-    body: JSON.stringify({ id: vid, snippet: { title: m.title, description: m.description, categoryId: "27", defaultLanguage: "en" }, localizations }) });
-  if (!r.ok) { const t = await r.text(); throw new Error(/insufficient|scope|403/i.test(t + r.status) ? "needs YouTube re-authorisation (run tools/yt_auth.py once): " + t.slice(0, 120) : `titles ${r.status}: ${t.slice(0, 140)}`); }
-  const done: string[] = [], errs: string[] = [];
-  if (job.timings?.length) for (const l of langs) {
-    try {
-      const b = "tfk" + crypto.randomUUID().replace(/-/g, "");
-      const body = `--${b}\r\ncontent-type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ snippet: { videoId: vid, language: l, name: LANG[l].name, isDraft: false } })}\r\n--${b}\r\ncontent-type: application/octet-stream\r\n\r\n${buildSrt(job.tr![l].narrations, job.timings)}\r\n--${b}--`;
-      const c = await fetch("https://www.googleapis.com/upload/youtube/v3/captions?uploadType=multipart&part=snippet", { method: "POST", headers: { ...auth, "content-type": `multipart/related; boundary=${b}` }, body });
-      if (c.ok) done.push(l); else errs.push(`${l} ${c.status}: ${(await c.text()).slice(0, 100)}`);
-    } catch (e: any) { errs.push(`${l}: ${String(e.message).slice(0, 80)}`); }
-  }
-  return `ok:titles ${langs.join(",")}; subtitles ${done.join(",") || "none"}` + (errs.length ? `; subtitle errors: ${errs[0]}` : "");
-}
 async function pubYouTube(env: Env, job: Job, _url: string) {
   const t = await (await fetch("https://oauth2.googleapis.com/token", { method: "POST",
     body: new URLSearchParams({ client_id: env.YT_CLIENT_ID, client_secret: env.YT_CLIENT_SECRET, refresh_token: env.YT_REFRESH_TOKEN, grant_type: "refresh_token" }) })).json() as any;
@@ -305,7 +273,6 @@ async function pubYouTube(env: Env, job: Job, _url: string) {
   const loc = init.headers.get("location"); if (!loc) throw new Error(await init.text());
   const up = await fetch(loc, { method: "PUT", headers: { "content-type": "video/mp4", "content-length": String(obj.byteLength) }, body: obj });
   const j = (await up.json()) as any; if (!up.ok) throw new Error(JSON.stringify(j));
-  try { job.i18n = { ...(job.i18n || {}), youtube: await ytI18n(env, job, t.access_token, j.id) }; } catch (e: any) { job.i18n = { ...(job.i18n || {}), youtube: "ERR:" + String(e.message).slice(0, 200) }; }
   return j.id;
 }
 
@@ -355,10 +322,10 @@ async function approveAndPublish(env: Env, job: Job, platforms?: string[]) {
 // Sends you the dubbed audio files and the steps to add them as switchable audio in YouTube Studio (that step cannot be automated).
 async function sendDubs(env: Env, job: Job) {
   if (!env.TG_ADMIN_ID || job.dubsSent) return;
-  const langs = (job.audioLangs || []).filter(l => LANG[l]); if (!langs.length && !job.i18n) return;
+  const langs = (job.audioLangs || []).filter(l => LANG[l]); if (!langs.length) return;
   const yt = String(job.results?.youtube || ""), vid = yt.startsWith("ok:") ? yt.slice(3) : "";
   job.dubsSent = true; await saveJob(env, job);
-  const lines = [`\u{1F310} Languages for "${job.title}"`, `YouTube titles/subtitles: ${job.i18n?.youtube || "n/a"}`, `Facebook subtitles: ${job.i18n?.facebook || "n/a"}`];
+  const lines = [`\u{1F310} Audio languages for "${job.title}"`];
   if (langs.length) lines.push("", "Audio files follow. To add each as a switchable audio language:", `YouTube Studio > ${vid ? `https://studio.youtube.com/video/${vid}/translations` : "your video > Subtitles"} > Add language (if not listed) > Audio > upload the file.`);
   await notifyAdmin(env, lines.join("\n"));
   for (const l of langs) await tg(env, "sendAudio", { chat_id: env.TG_ADMIN_ID, audio: `${env.WORKER_URL}/a/${job.id}.${l}.m4a`, title: `${LANG[l].name} audio`, caption: `${LANG[l].name} audio for "${job.title}"` }).catch(() => {});
