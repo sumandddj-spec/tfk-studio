@@ -114,23 +114,29 @@ def cf_image(prompt, img):
         time.sleep(3 + attempt * 4)
     return err or "Cloudflare allowance used up"
 
+BK_LAST = 0.0  # the free backup service allows 1 picture per 45 seconds per IP address, so space the requests out
+
 def backup_image(prompt, img):
     # Free backup picture service (no key). It stamps a small logo in the bottom corner, so crop that strip off.
+    global BK_LAST
     import urllib.parse
     err = ""
-    for attempt in range(4):
+    for attempt in range(5):
+        time.sleep(max(0, BK_LAST + 47 - time.time()))
+        BK_LAST = time.time()
         try:
             x = requests.get("https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt[:600]),
-                             params={"width": 768, "height": 768, "nologo": "true", "model": "flux", "seed": random.randint(1, 10**6)}, timeout=120)
+                             params={"width": 768, "height": 768, "nologo": "true", "model": "flux", "seed": random.randint(1, 10**6)}, timeout=150)
             if x.status_code == 200 and len(x.content) > 1000 and x.headers.get("content-type", "").startswith("image"):
                 open(img + ".raw", "wb").write(x.content)
                 sh("ffmpeg", "-y", "-i", img + ".raw", "-vf", "crop=in_w-48:in_h-48:24:0", "-q:v", "2", img)
                 return ""
-            err = f"HTTP {x.status_code} {x.headers.get('content-type', '')} {x.text[:80]!r}"
+            try: m = x.json()["error"]["message"]
+            except Exception: m = x.text
+            err = f"HTTP {x.status_code} {str(m)[:110]}"
         except Exception as e:
-            err = repr(e)[:120]
+            err = repr(e)[:110]
         print("backup image failed:", err, flush=True)
-        time.sleep(10 + attempt * 10)  # the free service rate-limits by IP; wait it out
     return err
 
 def clip(query, out, seconds):
