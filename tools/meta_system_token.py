@@ -13,25 +13,31 @@ APP_ID = "1849989316134935"
 PAGE_ID = "1494309847093140"
 IG_ID = "17841455405508536"
 G = "https://graph.facebook.com/v21.0"
-NEED = {"pages_show_list", "pages_read_engagement", "pages_manage_posts", "publish_video", "instagram_basic", "instagram_content_publish"}
+NEED = {"pages_show_list", "pages_read_engagement", "pages_manage_posts", "instagram_basic", "instagram_content_publish"}
 
 
-def get(path, **q):
+def get(path, quiet=False, **q):
     try:
         return json.load(urllib.request.urlopen(f"{G}/{path}?" + urllib.parse.urlencode(q)))
     except urllib.error.HTTPError as e:
+        if quiet:
+            return None
         sys.exit(f"Graph error on {path}: {e.read().decode()[:300]}")
 
 
-sys_tok = getpass.getpass("System user token (hidden): ").strip()
-app_secret = getpass.getpass("App secret (hidden): ").strip()
+sys_tok = getpass.getpass("System user token (hidden, paste then press Enter): ").strip()
 
 page = get(PAGE_ID, fields="name,access_token", access_token=sys_tok)
 if "access_token" not in page:
     sys.exit("The system user cannot get a Page token. Assign the Page to the system user with full control, then run again.")
 print("Page:", page.get("name"))
 
-d = get("debug_token", input_token=page["access_token"], access_token=f"{APP_ID}|{app_secret}")["data"]
+# A token can inspect itself; only if Meta refuses do we need the app secret.
+r = get("debug_token", quiet=True, input_token=page["access_token"], access_token=page["access_token"])
+if r is None:
+    app_secret = getpass.getpass("Meta wants the app secret for the check (hidden): ").strip()
+    r = get("debug_token", input_token=page["access_token"], access_token=f"{APP_ID}|{app_secret}")
+d = r["data"]
 exp = d.get("expires_at", 0)
 print("Token valid:", d.get("is_valid"), "| type:", d.get("type"), "| expires:", "never" if exp == 0 else exp)
 missing = sorted(NEED - set(d.get("scopes", [])))
