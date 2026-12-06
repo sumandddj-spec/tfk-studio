@@ -59,7 +59,8 @@ KVOICE = "af_heart"
 
 def kokoro_tts(text, out, sub):
     import numpy as np, soundfile as sf
-    audio, sr = KOKORO.create(text, voice=KVOICE, speed=0.9, lang="en-us")
+    vc = job.get("voice") or {"lang": "en-us", "voice": KVOICE}  # narrator voice and language chosen by the Worker (Hindi by default)
+    audio, sr = KOKORO.create(text, voice=vc["voice"], speed=0.9, lang=vc["lang"])
     keep = np.where(np.abs(audio) > 0.01)[0]  # trim leading/trailing silence
     lo, hi = (max(int(keep[0]) - sr // 20, 0), min(int(keep[-1]) + sr // 7, len(audio))) if len(keep) else (0, len(audio))
     audio = audio[lo:hi]; total = len(audio) / float(sr)
@@ -70,7 +71,7 @@ def kokoro_tts(text, out, sub):
         d = total * x / sum(wt); words.append((t, t + d, w)); t += d
     json.dump(words, open(sub, "w"))
 
-VOICES = [VOICE, "en-US-AriaNeural", "en-US-GuyNeural", "en-GB-SoniaNeural"]
+VOICES = ["en-US-AriaNeural", "en-US-JennyNeural", "en-GB-SoniaNeural", VOICE]  # fallback only; Kokoro af_heart is the normal narrator
 
 async def tts(text, out, sub):
     if KOKORO is not None:
@@ -78,7 +79,8 @@ async def tts(text, out, sub):
         except Exception as e: print("kokoro failed, falling back:", repr(e)[:200])
     last = None
     for attempt in range(8):
-        voice = VOICES[min(attempt // 2, len(VOICES) - 1)]
+        vs = ([job["edge"]] if job.get("edge") else []) + VOICES
+        voice = vs[min(attempt // 2, len(vs) - 1)]
         try:
             c = edge_tts.Communicate(text, voice); words = []
             with open(out, "wb") as f:
@@ -93,7 +95,7 @@ async def tts(text, out, sub):
         print("tts retry", attempt, voice, repr(last)[:120]); await asyncio.sleep(2 + attempt * 2)
     raise last
 
-STYLE = "Cute friendly children's cartoon illustration, bright cheerful colors, soft rounded shapes, simple background, no text, no words, no letters: "
+STYLE = "Friendly colorful cartoon illustration, bright cheerful colors, soft rounded shapes, simple background, no text, no words, no letters: "
 
 def clip(query, out, seconds):
     img = out + ".jpg"
@@ -121,6 +123,11 @@ for i, sc in enumerate(job["scenes"]):
     sh("ffmpeg","-y","-i",v,"-i",a,"-t",f"{d:.2f}","-c:v","copy","-c:a","aac","-ar","44100",f"w/seg{i}.mp4")
     segs.append(f"w/seg{i}.mp4")
     words = json.load(open(sub))
+    if sc.get("caption_en") and words:  # the narrator speaks Hindi; show the English translation, spread over the same time
+        ew = str(sc["caption_en"]).split(); lo, hi = words[0][0], words[-1][1]
+        wt = [len(w) + (4 if w[-1] in ".?!" else 2 if w[-1] in ",;:" else 0) for w in ew]; tt, words = lo, []
+        for w, x in zip(ew, wt):
+            dd = (hi - lo) * x / sum(wt); words.append((tt, tt + dd, w)); tt += dd
     for k in range(0, len(words), 3):  # 3-word burned-in captions
         g = words[k:k+3]
         txt = " ".join(("{\\c&H00E0FF&}" + x[2].upper() + "{\\r}") if x[2].strip(".,!?;:'\"").lower() in KEYS else x[2].upper() for x in g)

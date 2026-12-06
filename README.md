@@ -51,9 +51,11 @@ Never commit secrets. This repository contains none.
 - YouTube uploads from unaudited API projects are private until Google audits the project.
 - Uploaded videos are limited to 20 MB (Telegram's limit when fetching by URL).
 
-## Extra languages
+## Narrator language and extra languages
 
-Set `LANGS` (Settings page, e.g. `hi,es`, max 4). For every automatic video the Worker then:
+`VIDEO_LANG` (default `hi`) is the language the narrator speaks. With `hi`, Gemini writes each scene in Hindi plus an English translation (`caption_en`); the narrator uses the Kokoro Hindi voice and the burned-in captions, title, description and hashtags are English. Set `en` for fully English videos. The video cron runs once a day (12:00 UTC) and waits for Gemini instead of using the weaker Llama fallback; uploads are declared *not* made for kids, so the script prompt targets a general family audience.
+
+Set `LANGS` (Settings page, e.g. `en,es`, max 4; empty by default). For every automatic video the Worker then:
 - translates the narration script into each language that has a Kokoro voice (Gemini, then Llama, then Cloudflare m2m100) and stores it on the job (languages without a voice, e.g. Bengali, are skipped; no translated titles or subtitles are published);
 - the renderer records a dubbed audio file per language that has a Kokoro voice (hi, es, fr, pt, it, ja), each scene fitted to the English scene length;
 - sends you the audio files on Telegram with a link to YouTube Studio. Adding a file as a switchable **audio track** is a manual step in Studio (no API for it).

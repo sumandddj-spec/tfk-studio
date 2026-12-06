@@ -255,7 +255,7 @@ function drawKpis(){
   const fol=Object.values(d.stats?.channel||{}).reduce((n,x)=>n+(x.followers||0),0), live=d.jobs.filter(j=>["writing","pending","rendering","review","publishing","uploading"].includes(j.status)).length;
   k.replaceChildren(...[["Published",pub.length],["In progress",live],["Views",v],["Likes",l],["Comments",c],["Followers",fol]].map(([n,val])=>el("div",{class:"kpi"},el("b",{},fmt(val)),el("span",{},n))));
 }
-const LNAME={hi:"Hindi",bn:"Bengali",es:"Spanish",fr:"French",pt:"Portuguese",it:"Italian",ja:"Japanese",ta:"Tamil",te:"Telugu",mr:"Marathi",ar:"Arabic",id:"Indonesian"};
+const LNAME={en:"English",hi:"Hindi",bn:"Bengali",es:"Spanish",fr:"French",pt:"Portuguese",it:"Italian",ja:"Japanese",ta:"Tamil",te:"Telugu",mr:"Marathi",ar:"Arabic",id:"Indonesian"};
 function langBox(j){
   const yt=String(j.results?.youtube||""), vid=yt.startsWith("ok:")?yt.slice(3):"", ok=x=>String(x||"").startsWith("ok:");
   const files=(j.audioLangs||[]).map(l=>el("a",{href:S.api+"/a/"+j.id+"."+l+".m4a",target:"_blank",rel:"noopener",style:"margin-right:10px"},(LNAME[l]||l)+" audio"));
@@ -342,7 +342,7 @@ function drawInsights(){
     el("h3",{},"What the data suggests"),el("ul",{class:"rec"},...recommendations(d).map(t=>el("li",{},t))));
 }
 const refresh_=()=>refresh(true);
-function nextRuns(){ const out=[]; const now=new Date(); for(let d=0;d<2;d++) for(const h of [6,12,18]){ const t=new Date(Date.UTC(now.getUTCFullYear(),now.getUTCMonth(),now.getUTCDate()+d,h)); if(t>now) out.push(t); } return out.slice(0,3); }
+function nextRuns(){ const out=[]; const now=new Date(); for(let d=0;d<2;d++) for(const h of [12]){ const t=new Date(Date.UTC(now.getUTCFullYear(),now.getUTCMonth(),now.getUTCDate()+d,h)); if(t>now) out.push(t); } return out.slice(0,3); }
 function drawInfo(){
   const c=$("#infoCard"); if(!c||!S.data) return; const d=S.data;
   fill(c,el("h2",{},"Information"),el("div",{class:"cols2"},
@@ -379,9 +379,9 @@ const GROUPS=[
  {t:"Script writer (Gemini)",test:"gemini",keys:["GEMINI_API_KEY"]},
  {t:"Video renderer (Kaggle)",test:"kaggle",keys:["KAGGLE_USERNAME","KAGGLE_KEY"]},
  {t:"Renderer (GitHub)",test:"github",hint:"Main renderer when set (about 3 minutes, no queue); Kaggle becomes the backup if GitHub has not started a video after 10 minutes. Token: a fine-grained GitHub token for this one repository with Actions read and write. If you rename the GitHub account, update the repository name here.",keys:["GH_REPO","GH_TOKEN"]},
- {t:"Languages",keys:["LANGS"],hint:"Extra languages, comma separated, up to 4. Each gets a dubbed audio file you can download (only languages with a voice: hi, es, fr, pt, it, ja). Codes: hi Hindi, bn Bengali, es Spanish, fr French, pt Portuguese, it Italian, ja Japanese, ta Tamil, te Telugu, mr Marathi, ar Arabic, id Indonesian. Bengali, Tamil, Telugu, Marathi, Arabic and Indonesian have no voice yet (subtitles only)."},
+ {t:"Languages",keys:["VIDEO_LANG","LANGS"],hint:"VIDEO_LANG is the language the narrator speaks (hi = Hindi with English captions, en = English). LANGS: extra dubbed audio files, comma separated, up to 4. Each gets a dubbed audio file you can download (only languages with a voice: hi, es, fr, pt, it, ja). Codes: hi Hindi, bn Bengali, es Spanish, fr French, pt Portuguese, it Italian, ja Japanese, ta Tamil, te Telugu, mr Marathi, ar Arabic, id Indonesian. Bengali, Tamil, Telugu, Marathi, Arabic and Indonesian have no voice yet (subtitles only)."},
  {t:"Behaviour",keys:["AUTO_PUBLISH_HOURS","NICHE"],hint:"Auto-publish hours: how long a video may wait for your decision (0 = never auto-publish)."}];
-const LABEL={YT_CLIENT_ID:"Client ID",YT_CLIENT_SECRET:"Client secret",YT_REFRESH_TOKEN:"Refresh token",META_TOKEN:"Page access token",FB_PAGE_ID:"Facebook Page ID",IG_USER_ID:"Instagram account ID",TG_BOT_TOKEN:"Bot token",TG_CHAT_ID:"Channel (e.g. @name)",TG_ADMIN_ID:"Your Telegram user ID",GEMINI_API_KEY:"Gemini API key",KAGGLE_USERNAME:"Kaggle username",KAGGLE_KEY:"Kaggle API key",AUTO_PUBLISH_HOURS:"Auto-publish after (hours)",NICHE:"Topic area",LANGS:"Extra languages (codes)",GH_REPO:"Repository (owner/name)",GH_TOKEN:"GitHub token",JOB_TOKEN:"Admin token"};
+const LABEL={YT_CLIENT_ID:"Client ID",YT_CLIENT_SECRET:"Client secret",YT_REFRESH_TOKEN:"Refresh token",META_TOKEN:"Page access token",FB_PAGE_ID:"Facebook Page ID",IG_USER_ID:"Instagram account ID",TG_BOT_TOKEN:"Bot token",TG_CHAT_ID:"Channel (e.g. @name)",TG_ADMIN_ID:"Your Telegram user ID",GEMINI_API_KEY:"Gemini API key",KAGGLE_USERNAME:"Kaggle username",KAGGLE_KEY:"Kaggle API key",AUTO_PUBLISH_HOURS:"Auto-publish after (hours)",NICHE:"Topic area",VIDEO_LANG:"Narrator language",LANGS:"Extra languages (codes)",GH_REPO:"Repository (owner/name)",GH_TOKEN:"GitHub token",JOB_TOKEN:"Admin token"};
 function settingsView(){ return el("div",{style:"max-width:820px"},el("section",{class:"card"},el("h2",{},"Connections and keys"),el("p",{class:"sub"},"Changes are saved at once and become active everywhere within about a minute. Leave a field empty to keep the current value. Secrets are never shown in full after saving."),el("div",{id:"cfgBox"},el("div",{class:"empty"},"Loading…")))); }
 async function loadCfg(){ S.cfg=await api("/api/config"); drawCfg(); }
 function drawCfg(){

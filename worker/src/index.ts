@@ -9,14 +9,14 @@ interface Env {
   NICHE: string; KAGGLE_USERNAME: string; KAGGLE_KERNEL_SLUG: string; WORKER_URL: string;
   IG_USER_ID: string; FB_PAGE_ID: string; TG_CHAT_ID: string; TG_ADMIN_ID: string;
   GEMINI_API_KEY: string; KAGGLE_KEY: string; JOB_TOKEN: string; TG_BOT_TOKEN: string;
-  LANGS?: string; GH_TOKEN?: string; GH_REPO?: string; META_TOKEN: string; YT_CLIENT_ID: string; YT_CLIENT_SECRET: string; YT_REFRESH_TOKEN: string;
+  LANGS?: string; VIDEO_LANG?: string; GH_TOKEN?: string; GH_REPO?: string; META_TOKEN: string; YT_CLIENT_ID: string; YT_CLIENT_SECRET: string; YT_REFRESH_TOKEN: string;
 }
-type Job = { id: string; source?: string; ghAt?: number; ghErrAt?: number; kgAt?: number; tr?: Record<string, { title: string; hook: string; caption: string; narrations: string[] }>; dubs?: Record<string, { lang: string; voice: string }>; timings?: number[][]; audioLangs?: string[]; i18n?: Record<string, string>; dubsSent?: boolean; topic?: string; genAt?: number; tries?: number; events?: { t: number; m: string }[]; progress?: { step: string; done: number; total: number; t: number }; status: "writing" | "uploading" | "pending" | "rendering" | "review" | "publishing" | "rejected" | "published" | "failed"; title: string;
+type Job = { id: string; source?: string; ghAt?: number; ghErrAt?: number; kgAt?: number; noFallback?: boolean; lang?: string; voice?: { lang: string; voice: string }; edge?: string; tr?: Record<string, { title: string; hook: string; caption: string; narrations: string[] }>; dubs?: Record<string, { lang: string; voice: string }>; timings?: number[][]; audioLangs?: string[]; i18n?: Record<string, string>; dubsSent?: boolean; topic?: string; genAt?: number; tries?: number; events?: { t: number; m: string }[]; progress?: { step: string; done: number; total: number; t: number }; status: "writing" | "uploading" | "pending" | "rendering" | "review" | "publishing" | "rejected" | "published" | "failed"; title: string;
   createdAt?: number; claimedAt?: number; attempts?: number; caption: string; hashtags: string[]; hook?: string; gen?: string; words?: number; keywords?: string[]; yt_title?: string; yt_description?: string; scenes: { narration: string; visual_query: string }[]; results?: Record<string, string> };
 
 
 // ---------- 0. Shared helpers: config overrides, job storage, events, log ----------
-const CFG_KEYS = ["JOB_TOKEN", "GEMINI_API_KEY", "KAGGLE_KEY", "KAGGLE_USERNAME", "TG_BOT_TOKEN", "TG_CHAT_ID", "TG_ADMIN_ID", "META_TOKEN", "FB_PAGE_ID", "IG_USER_ID", "YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN", "AUTO_PUBLISH_HOURS", "NICHE", "LANGS", "GH_TOKEN", "GH_REPO"];
+const CFG_KEYS = ["JOB_TOKEN", "GEMINI_API_KEY", "KAGGLE_KEY", "KAGGLE_USERNAME", "TG_BOT_TOKEN", "TG_CHAT_ID", "TG_ADMIN_ID", "META_TOKEN", "FB_PAGE_ID", "IG_USER_ID", "YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN", "AUTO_PUBLISH_HOURS", "NICHE", "LANGS", "VIDEO_LANG", "GH_TOKEN", "GH_REPO"];
 const SECRET_CFG = new Set(["GH_TOKEN", "JOB_TOKEN", "GEMINI_API_KEY", "KAGGLE_KEY", "TG_BOT_TOKEN", "META_TOKEN", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN"]);
 async function applyCfg(env: Env): Promise<Env> {
   try {
@@ -46,13 +46,31 @@ async function addLog(env: Env, level: string, text: string) {
 
 // ---------- 1. Script generation (Claude) ----------
 const wc = (j: any) => (j.scenes || []).reduce((n: number, s: any) => n + String(s.narration || "").split(/\s+/).filter(Boolean).length, 0);
-async function generateJob(env: Env, topic?: string): Promise<Job> {
+// Each weekday has its own theme and each video gets one of several story shapes, so the channel is a recognisable series and
+// no two videos have the same structure (YouTube penalises channels whose videos all follow one template).
+const THEMES = ["amazing animals", "space and planets", "easy science experiments", "plants, trees and nature", "weather, water and the earth", "the human body and senses", "inventions and how things work"];
+const SHAPES = [
+  "Open with a mystery question, give two wrong guesses kids might make, then reveal the real answer.",
+  "Myth versus fact: state a common belief, then show what is really true and why.",
+  "Three amazing facts, counting 1, 2, 3, with the most surprising one last.",
+  "A 'what would happen if' adventure, then explain what really happens.",
+  "Follow one tiny thing on a journey (a drop of water, a seed, a sound) from start to finish.",
+  "Compare two things kids know well and find one big surprising difference.",
+  "Zoom from big to small (or small to big) to show a hidden world.",
+];
+async function generateJob(env: Env, topic?: string, noFallback = false): Promise<Job> {
+  const day = Math.floor(Date.now() / 86400e3), theme = THEMES[new Date().getUTCDay()], shape = SHAPES[day % SHAPES.length];
   const used = JSON.parse((await env.KV.get("topics")) || "[]") as string[];
-  const prompt = `Niche: ${env.NICHE}.${topic ? " The video must be about this specific topic: " + topic + "." : ""} Write a 35-45 second vertical-video explainer for children aged 5-9 (exactly 10 scenes, and each scene's narration is TWO full sentences of about 8 words each, around 13 words per scene and 125-135 words in total, so it fills 40 seconds when read aloud. Example narration (do not use quote marks inside narration text): Magnets have an invisible power called magnetism. It pulls some metal things closer, like a tiny hug!). Use simple words, a friendly cheerful narrator, wonder and curiosity. Strictly child-safe: no violence, fear, death, politics, brands or anything unsuitable.
+  const vl = videoLang(env), hindi = vl !== "en", VN = LANG[vl].name;
+  const langRule = hindi
+    ? `LANGUAGE: the narrator speaks ${VN}. Write every scene's "narration" in natural spoken ${VN} in its own script, with simple everyday words (common science words may stay as people say them). For every scene also write "caption_en": an easy, natural ENGLISH translation of that narration with the same meaning and about the same length, used as the on-screen caption. Every other field (title, hook, keywords, yt_title, yt_description, caption, hashtags) is in English, and "keywords" are English words that appear in the captions. visual_query is English.`
+    : `LANGUAGE: English everywhere.`;
+  const prompt = `Niche: ${env.NICHE}.${topic ? " The video must be about this specific topic: " + topic + "." : ` Today's series theme: ${theme}. Pick a specific, concrete topic inside that theme (not a broad one like "animals").`} Story shape for this video: ${shape} Write a 35-45 second vertical-video explainer for curious viewers of all ages: families, students and adults. It is friendly and cheerful but not childish: never address the viewer as a child and use no baby talk (exactly 10 scenes, and each scene's narration is TWO full sentences of about 8 words each, around 13 words per scene and 125-135 words in total, so it fills 40 seconds when read aloud. Example narration, shown in English only to show the length and tone (do not use quote marks inside narration text): Magnets have an invisible power called magnetism. It pulls some metal things closer, like a tiny hug!). Use simple words, wonder and curiosity. Strictly family-safe: no violence, fear, death, politics, brands or anything unsuitable.
+${langRule}
 Avoid these used topics: ${used.slice(-60).join("; ") || "none"}.
-Start with a fun question or surprise; end with a tiny 'did you know' or a question for kids to ask a grown-up. Strong hook in the first sentence, 10 scenes, accurate facts only.
+The very first sentence is a hook of 10 words or fewer that makes the viewer want to hear the answer (a surprising claim or a curious question; do not start with 'Did you know'). Include at least two concrete, checkable facts (a number, a size, a name) and one simple comparison anyone can picture. End with a question to talk about with someone. 10 scenes, accurate facts only, nothing invented.
 Titles must describe THIS video's actual content and curiosity gap (no clickbait lies, no emojis).
-Return ONLY JSON: {"topic":"","title":"<=70 chars","hook":"2-4 word on-screen title for the first seconds, plain letters only, no emoji, no punctuation except ? or !","keywords":["up to 5 key words that appear in the narration, e.g. animal or science words"],"yt_title":"<=60 chars, specific to the content, curiosity-driven","yt_description":"2-3 friendly sentences summarising what the video teaches, for parents and kids","caption":"1-2 short sentences with one question for kids","hashtags":["4-6 relevant hashtags"],"scenes":[{"narration":"two sentences, 14-18 words","visual_query":"8-15 word description of one simple, cute, child-safe cartoon illustration for this scene, no text in the picture"}]}`;
+Return ONLY JSON: {"topic":"","title":"<=70 chars","hook":"2-4 word on-screen title for the first seconds, plain English letters only, no emoji, no punctuation except ? or !","keywords":["up to 5 key words that appear in the captions, e.g. animal or science words"],"yt_title":"<=60 chars, specific to the content, curiosity-driven","yt_description":"3-4 friendly sentences: what the video teaches, one fact from it, and a question to talk about together","caption":"1-2 short sentences with one question","hashtags":["4-6 relevant hashtags"],"scenes":[{"narration":"two sentences, 14-18 words"${hindi ? ',"caption_en":"English translation of the narration"' : ""},"visual_query":"8-15 word description of one simple, friendly cartoon illustration for this scene, no text in the picture"}]}`;
   let j: any; let gen = "gemini";
   try {
   for (let attempt = 1; ; attempt++) {
@@ -66,11 +84,12 @@ Return ONLY JSON: {"topic":"","title":"<=70 chars","hook":"2-4 word on-screen ti
       const text = ((await r.json()) as any).candidates[0].content.parts[0].text as string;
       j = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
       if (!j.scenes?.length) throw new Error("no scenes");
-      if (wc(j) < 110 && attempt < 3) throw new Error("script too short: " + wc(j) + " words");
+      if (wc(j) < (hindi ? 90 : 110) && attempt < 3) throw new Error("script too short: " + wc(j) + " words");
       break;
-    } catch (e: any) { if (attempt >= 3 || /Gemini 429/.test(String(e.message))) throw e; }
+    } catch (e: any) { if (attempt >= (noFallback ? 5 : 3) || /Gemini 429/.test(String(e.message))) throw e; await new Promise(r => setTimeout(r, 4000 * attempt)); }
   }
   } catch (geminiErr) {
+    if (noFallback) throw geminiErr; // scheduled videos wait for Gemini instead of publishing a weaker Llama script
     // Fallback: free Workers AI model
     gen = "llama(" + String((geminiErr as any).message).slice(0, 60) + ")";
     for (let attempt = 1; ; attempt++) {
@@ -79,19 +98,20 @@ Return ONLY JSON: {"topic":"","title":"<=70 chars","hook":"2-4 word on-screen ti
         const text = String(out.choices?.[0]?.message?.content ?? out.response ?? "");
         j = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
         if (!j.scenes?.length) throw new Error("no scenes");
-        if (wc(j) < 110 && attempt < 3) throw new Error("script too short: " + wc(j) + " words");
+        if (wc(j) < (hindi ? 90 : 110) && attempt < 3) throw new Error("script too short: " + wc(j) + " words");
         break;
       } catch (e) { if (attempt >= 3) throw new Error(`Gemini failed (${String((geminiErr as any).message).slice(0, 120)}) and fallback failed: ${e}`); }
     }
   }
   used.push(j.topic); await env.KV.put("topics", JSON.stringify(used.slice(-200)));
-  return { id: crypto.randomUUID().slice(0, 8), createdAt: Date.now(), attempts: 0, status: "pending", source: "auto", events: [{ t: Date.now(), m: `Script written (${wc(j)} words, ${(j.scenes || []).length} scenes, ${gen.slice(0, 20)})` }], gen, words: wc(j), title: j.title, hook: String(j.hook || "").slice(0, 40) || undefined, keywords: Array.isArray(j.keywords) ? j.keywords.map(String).slice(0, 8) : [], yt_title: j.yt_title, yt_description: j.yt_description, caption: j.caption, hashtags: j.hashtags, scenes: j.scenes };
+  return { id: crypto.randomUUID().slice(0, 8), createdAt: Date.now(), attempts: 0, status: "pending", source: "auto", lang: vl, voice: LANG[vl].kokoro, edge: LANG[vl].edge, events: [{ t: Date.now(), m: `Script written (${wc(j)} words, ${(j.scenes || []).length} scenes, ${gen.slice(0, 20)})` }], gen, words: wc(j), title: j.title, hook: String(j.hook || "").slice(0, 40) || undefined, keywords: Array.isArray(j.keywords) ? j.keywords.map(String).slice(0, 8) : [], yt_title: j.yt_title, yt_description: j.yt_description, caption: j.caption, hashtags: j.hashtags, scenes: j.scenes };
 }
 
 // ---------- 1b. Extra languages: translated titles/subtitles and dubbed audio files ----------
 // kokoro = voice for the dubbed audio file (languages without one get titles + subtitles only). fb = Facebook caption locale.
-const LANG: Record<string, { name: string; fb: string; kokoro?: { lang: string; voice: string } }> = {
-  hi: { name: "Hindi", fb: "hi_IN", kokoro: { lang: "hi", voice: "hf_alpha" } },
+const LANG: Record<string, { name: string; fb: string; kokoro?: { lang: string; voice: string }; edge?: string }> = {
+  en: { name: "English", fb: "en_US", kokoro: { lang: "en-us", voice: "af_heart" }, edge: "en-US-AriaNeural" },
+  hi: { name: "Hindi", fb: "hi_IN", kokoro: { lang: "hi", voice: "hf_alpha" }, edge: "hi-IN-SwaraNeural" },
   bn: { name: "Bengali", fb: "bn_IN" },
   es: { name: "Spanish", fb: "es_LA", kokoro: { lang: "es", voice: "ef_dora" } },
   fr: { name: "French", fb: "fr_FR", kokoro: { lang: "fr-fr", voice: "ff_siwis" } },
@@ -101,8 +121,9 @@ const LANG: Record<string, { name: string; fb: string; kokoro?: { lang: string; 
   ta: { name: "Tamil", fb: "ta_IN" }, te: { name: "Telugu", fb: "te_IN" }, mr: { name: "Marathi", fb: "mr_IN" },
   ar: { name: "Arabic", fb: "ar_AR" }, id: { name: "Indonesian", fb: "id_ID" },
 };
-const LLAMA_LANGS = ["hi", "es", "fr", "pt", "it"]; // languages the free Llama fallback can translate
-const chosenLangs = (env: Env) => String(env.LANGS ?? "").split(/[\s,]+/).map(x => x.trim().toLowerCase()).filter((x, i, a) => LANG[x] && a.indexOf(x) === i).slice(0, 4);
+const LLAMA_LANGS = ["en", "hi", "es", "fr", "pt", "it"]; // languages the free Llama fallback can translate
+const videoLang = (env: Env) => { const l = String(env.VIDEO_LANG || "hi").trim().toLowerCase(); return LANG[l] ? l : "en"; }; // language the narrator speaks
+const chosenLangs = (env: Env) => String(env.LANGS ?? "").split(/[\s,]+/).map(x => x.trim().toLowerCase()).filter((x, i, a) => LANG[x] && a.indexOf(x) === i && x !== videoLang(env)).slice(0, 4);
 const hashtagLine = (job: Job) => job.hashtags.map(h => "#" + String(h).replace(/^#/, "")).join(" ");
 
 async function geminiText(env: Env, prompt: string, ms = 45000, json = true): Promise<string> {
@@ -120,9 +141,9 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 // lines, parsed leniently. Never throws: a language that still fails is simply left out for this video.
 async function translateJob(env: Env, job: Job): Promise<void> {
   const langs = chosenLangs(env).filter(l => LANG[l].kokoro); if (!langs.length || !job.scenes?.length) return; // only languages that get a dubbed audio file are translated
-  const n = job.scenes.length;
+  const n = job.scenes.length, SRC = LANG[job.lang || "en"]?.name || "English";
   const clean = (x: Tr): Tr => ({ title: x.title.slice(0, 90), hook: x.hook.slice(0, 40), caption: x.caption.slice(0, 400), narrations: x.narrations });
-  const ask = (l: string) => `Translate this children's (ages 5-9) video script from English into ${LANG[l].name}. Keep the same warm spoken tone, and keep each narration about the same length as the English one because it has to fit the same time. Write the ${LANG[l].name} text in its normal script. The hook uses plain letters only, no emoji.
+  const ask = (l: string) => `Translate this short video script from ${SRC} into ${LANG[l].name}. Keep the same warm spoken tone, and keep each narration about the same length as the English one because it has to fit the same time. Write the ${LANG[l].name} text in its normal script. The hook uses plain letters only, no emoji.
 Reply with ONLY these lines, nothing else, one item per line, no quotation marks around the text, no markdown:
 TITLE: <title>
 HOOK: <hook>
@@ -151,7 +172,7 @@ ${job.scenes.map((x, i) => `${i + 1}: ${String(x.narration).replace(/\s*\n+\s*/g
     }
     // Last resort for any language: Cloudflare's own translation model, line by line (plainer wording, but it covers Bengali and needs no Gemini).
     try {
-      const tx = async (text: string) => { const o: any = await env.AI.run("@cf/meta/m2m100-1.2b", { text: String(text).slice(0, 600), source_lang: "en", target_lang: l }); const t = String(o.translated_text ?? "").trim(); if (!t) throw new Error("empty"); return t; };
+      const tx = async (text: string) => { const o: any = await env.AI.run("@cf/meta/m2m100-1.2b", { text: String(text).slice(0, 600), source_lang: job.lang || "en", target_lang: l }); const t = String(o.translated_text ?? "").trim(); if (!t) throw new Error("empty"); return t; };
       const [title, hook, caption, ...narrations] = await Promise.all([job.title, "", job.caption || "", ...job.scenes!.map(x => x.narration)].map((x, i) => (i === 1 ? Promise.resolve("") : tx(x))));
       return [l, clean({ title, hook, caption, narrations })];
     } catch (e: any) { note("m2m " + String(e.message).slice(0, 40)); }
@@ -199,7 +220,8 @@ async function startRenderer(env: Env, job: Job): Promise<string> {
 }
 
 async function startPipeline(env: Env, stub?: Job, topic?: string) {
-  const job = await generateJob(env, topic);
+  const job = await generateJob(env, topic, !!stub?.noFallback);
+  if (stub?.noFallback) job.noFallback = true;
   await translateJob(env, job).catch(e => ev(job, "Translation skipped: " + String(e.message).slice(0, 100)));
   if (stub) { job.id = stub.id; job.createdAt = stub.createdAt; job.events = [...(stub.events || []), ...(job.events || [])]; }
   ev(job, "Queued for rendering");
@@ -215,6 +237,9 @@ async function runGenerate(env: Env, stub: Job) {
   stub.genAt = Date.now(); ev(stub, "Writing the script"); await saveJob(env, stub);
   try { await startPipeline(env, stub, stub.topic); }
   catch (e: any) {
+    if (stub.noFallback && (stub.tries || 0) < 3 && /Gemini/.test(String(e.message))) { // Gemini busy: try again in about 20 minutes instead of using Llama
+      ev(stub, `Gemini is busy (${String(e.message).slice(0, 80)}); will try again in about 20 minutes`); stub.genAt = Date.now() + 16 * 60e3; await saveJob(env, stub); return;
+    }
     const cur = JSON.parse((await env.KV.get(`job:${stub.id}`)) || "null") as Job | null;
     const j = cur && cur.status !== "writing" ? cur : stub; // keep what startPipeline already saved
     const already = j.status === "failed";
@@ -269,7 +294,7 @@ async function pubYouTube(env: Env, job: Job, _url: string) {
   const obj = await env.KV.get(`video:${job.id}`, "arrayBuffer"); if (!obj) throw new Error("video missing");
   const init = await fetch("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status", {
     method: "POST", headers: { Authorization: `Bearer ${t.access_token}`, "content-type": "application/json", "X-Upload-Content-Type": "video/mp4" },
-    body: JSON.stringify({ snippet: { ...ytMeta(job), categoryId: "27", defaultLanguage: "en", defaultAudioLanguage: "en" }, status: { privacyStatus: "public", selfDeclaredMadeForKids: true } }) });
+    body: JSON.stringify({ snippet: { ...ytMeta(job), categoryId: "27", defaultLanguage: "en", defaultAudioLanguage: job.lang || "en" }, status: { privacyStatus: "public", selfDeclaredMadeForKids: false } }) });
   const loc = init.headers.get("location"); if (!loc) throw new Error(await init.text());
   const up = await fetch(loc, { method: "PUT", headers: { "content-type": "video/mp4", "content-length": String(obj.byteLength) }, body: obj });
   const j = (await up.json()) as any; if (!up.ok) throw new Error(JSON.stringify(j));
@@ -356,8 +381,8 @@ async function autoPublish(env: Env) {
       j.status = "failed"; ev(j, "Timed out after 6 hours"); await saveJob(env, j); continue;
     }
     if (j.status === "writing" && Date.now() - (j.genAt || j.createdAt || 0) > 4 * 60e3) { // script writing was cut off (e.g. the dashboard tab was closed)
-      if ((j.tries || 0) >= 1 || Date.now() - (j.createdAt || 0) > 30 * 60e3) { j.status = "failed"; ev(j, "The script could not be written in time"); await saveJob(env, j); continue; }
-      j.tries = 1; ev(j, "Script not finished; retrying in the background"); await runGenerate(env, j); break;
+      if ((j.tries || 0) >= (j.noFallback ? 4 : 1) || Date.now() - (j.createdAt || 0) > (j.noFallback ? 3 * 3600e3 : 30 * 60e3)) { j.status = "failed"; ev(j, "The script could not be written in time"); await saveJob(env, j); await notifyAdmin(env, `\u26a0\ufe0f The daily video could not be written (Gemini kept failing).`, {}, "error").catch(() => {}); continue; }
+      j.tries = (j.tries || 0) + 1; ev(j, "Script not finished; retrying in the background"); await runGenerate(env, j); break;
     }
     const idle = Date.now() - ((j.events || []).slice(-1)[0]?.t || j.createdAt || 0) > 10 * 60e3, fresh = Date.now() - (j.createdAt || 0) < 5 * 3600e3;
     if (j.status === "pending" && !j.attempts && !j.kgAt && idle && fresh) { // the main renderer has not picked the job up: start the other one
@@ -388,10 +413,10 @@ async function autoPublish(env: Env) {
 async function healthCheck(env: Env): Promise<{ text: string; issues: string[]; info: string[] }> {
   const now = Date.now(), H = 3600e3, issues: string[] = [], info: string[] = [];
   const jobs = await recentJobs(env, 60);
-  const day = jobs.filter(j => now - (j.createdAt || 0) < 24 * H);
+  const day = jobs.filter(j => now - (j.createdAt || 0) < 30 * H);
   const by: Record<string, number> = {}; for (const j of day) by[j.status] = (by[j.status] || 0) + 1;
-  info.push(`Last 24h: ${day.length} video(s)` + (day.length ? " (" + Object.entries(by).map(([k, v]) => `${v} ${k}`).join(", ") + ")" : ""));
-  if (!day.length) issues.push("No video was created in the last 24h (cron or script generation problem).");
+  info.push(`Last 30h: ${day.length} video(s)` + (day.length ? " (" + Object.entries(by).map(([k, v]) => `${v} ${k}`).join(", ") + ")" : ""));
+  if (!day.length) issues.push("No video was created in the last 30h (cron or script generation problem).");
   for (const j of day) {
     const age = now - (j.claimedAt || j.createdAt || 0);
     if (j.status === "failed") issues.push(`Failed: "${j.title}" (${j.id})`);
@@ -516,7 +541,7 @@ async function apiState(env: Env) {
     log: (log ? JSON.parse(log) : []).slice(-80).reverse(),
     alerts: computeAlerts(env, jobs, hl, st, dismissed ? JSON.parse(dismissed) : []),
     platforms: Object.fromEntries(PLATFORMS.map(p => [p, configured(env, p)])),
-    settings: { autoPublishHours: Number((env as any).AUTO_PUBLISH_HOURS || 0), niche: env.NICHE, crons: { videos: "06:00, 12:00, 18:00 UTC", health: "03:30 UTC daily", stats: "every 6 hours", autopublish: "every 10 minutes" }, overridden: Object.keys(cfgRaw ? JSON.parse(cfgRaw) : {}) },
+    settings: { autoPublishHours: Number((env as any).AUTO_PUBLISH_HOURS || 0), niche: env.NICHE, crons: { videos: "12:00 UTC daily", health: "03:30 UTC daily", stats: "every 6 hours", autopublish: "every 10 minutes" }, overridden: Object.keys(cfgRaw ? JSON.parse(cfgRaw) : {}) },
   };
 }
 
@@ -634,7 +659,10 @@ export default {
       if (e.cron === "30 3 * * *") await healthCheck(env);
       else if (e.cron === "*/10 * * * *") await autoPublish(env);
       else if (e.cron === "15 */6 * * *") await collectStats(env);
-      else await startPipeline(env);
+      else { // the daily video: a "writing" job that waits for Gemini (see runGenerate and the janitor)
+        const stub: Job = { id: crypto.randomUUID().slice(0, 8), createdAt: Date.now(), status: "writing", source: "auto", noFallback: true, title: "Writing script...", caption: "", hashtags: [], scenes: [], events: [{ t: Date.now(), m: "Scheduled daily video" }] };
+        await saveJob(env, stub); await runGenerate(env, stub);
+      }
     };
     ctx.waitUntil(run().catch(async err => { await notifyAdmin(env, `⚠️ Scheduled task failed (${e.cron}): ${String(err).slice(0, 400)}`, {}, "error").catch(() => {}); }));
   },

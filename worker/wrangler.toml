@@ -4,7 +4,7 @@ main = "src/index.ts"
 compatibility_date = "2026-11-01"
 
 [triggers]
-crons = ["0 6,12,18 * * *", "30 3 * * *", "*/10 * * * *", "15 */6 * * *"]   # 3 videos/day (UTC) - adjust
+crons = ["0 12 * * *", "30 3 * * *", "*/10 * * * *", "15 */6 * * *"]   # 1 video/day at 12:00 UTC - adjust
 
 [[kv_namespaces]]
 binding = "KV"
@@ -18,9 +18,10 @@ type = "Text"
 globs = ["**/*.py"]
 
 [vars]
-LANGS = "hi,es"
+LANGS = ""
+VIDEO_LANG = "hi"
 GH_REPO = "sumandddj-spec/tfk-studio"
-NICHE = "fun science, animals, space and nature facts for kids"
+NICHE = "amazing science, animals, space and nature facts for curious people of all ages"
 KAGGLE_USERNAME = "ssumandey"
 KAGGLE_KERNEL_SLUG = "faceless-renderer"
 WORKER_URL = "https://faceless-video.faceless-video.workers.dev"
