@@ -99,12 +99,18 @@ STYLE = "Friendly colorful cartoon illustration, bright cheerful colors, soft ro
 
 def clip(query, out, seconds):
     img = out + ".jpg"
-    for _ in range(3):
-        x = requests.post(f"{WORKER}/image", headers=H, json={"prompt": STYLE + query}, timeout=120)
-        if x.status_code == 200 and len(x.content) > 1000:
-            open(img, "wb").write(x.content); break
-    else:
-        sh("ffmpeg","-y","-f","lavfi","-i",f"color=c=0x4a90d9:s={W}x{HT}:d={seconds}","-c:v","libx264",out); return
+    err = ""
+    for attempt in range(4):
+        try:
+            x = requests.post(f"{WORKER}/image", headers=H, json={"prompt": STYLE + query}, timeout=120)
+            if x.status_code == 200 and len(x.content) > 1000:
+                open(img, "wb").write(x.content); break
+            err = f"HTTP {x.status_code}: {x.text[:200]}"
+        except Exception as e:
+            err = repr(e)[:200]
+        time.sleep(3 + attempt * 4)
+    else:  # never publish a video with blank scenes: fail the job so the dashboard and Telegram say why
+        raise RuntimeError("Could not generate the scene picture (the free daily AI image allowance may be used up; it resets at 00:00 UTC). Last error: " + err)
     n = int(seconds * 30) + 1
     fc = (f"[0:v]split[a][b];[a]scale={W}:{HT}:force_original_aspect_ratio=increase,crop={W}:{HT},boxblur=40[bg];"
           f"[b]scale=2160:2160,zoompan=z='min(zoom+0.0006,1.2)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={n}:s={W}x{W}:fps=30[fg];"

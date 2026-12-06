@@ -699,9 +699,11 @@ export default {
     if (u.pathname === "/test/telegram") { const r = await tg(env, "sendMessage", { chat_id: env.TG_CHAT_ID, text: "Setup test: the publisher bot is connected." }); return new Response(await r.text(), { status: r.status }); }
     if (u.pathname === "/image" && req.method === "POST") {
       const { prompt } = (await req.json()) as { prompt: string };
-      const out = await env.AI.run("@cf/black-forest-labs/flux-1-schnell", { prompt: String(prompt).slice(0, 1000), steps: 4 });
-      const bin = Uint8Array.from(atob(out.image), c => c.charCodeAt(0));
-      return new Response(bin, { headers: { "content-type": "image/jpeg" } });
+      try {
+        const out = await env.AI.run("@cf/black-forest-labs/flux-1-schnell", { prompt: String(prompt).slice(0, 1000), steps: 4 });
+        const bin = Uint8Array.from(atob(out.image), c => c.charCodeAt(0));
+        return new Response(bin, { headers: { "content-type": "image/jpeg" } });
+      } catch (e: any) { return new Response("image error: " + String(e.message).slice(0, 300), { status: 503 }); } // the renderer shows this in the failure message
     }
     if (u.pathname === "/jobs") return Response.json((await recentJobs(env, 6)).map(j => ({ id: j.id, title: j.title, status: j.status, scenes: j.scenes?.length, words: j.words ?? wc(j), gen: j.gen })));
     if (u.pathname === "/health") return new Response((await healthCheck(env)).text);
