@@ -58,6 +58,40 @@ const SHAPES = [
   "Compare two things kids know well and find one big surprising difference.",
   "Zoom from big to small (or small to big) to show a hidden world.",
 ];
+// Gemini models to try, best first. The main model is often overloaded (503) or out of free quota (429) for hours, and quotas are per model,
+// so each attempt moves on to the next model. The list of other flash models comes from the API itself and is cached for a day.
+const GEMINI_MAIN = "gemini-3.8-flash";
+async function geminiModels(env: Env): Promise<string[]> {
+  let others: string[] = [];
+  try {
+    const c = JSON.parse((await env.KV.get("gemini:models")) || "null") as { t: number; m: string[] } | null;
+    if (c && Date.now() - c.t < 86400e3) others = c.m;
+    else {
+      const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", { headers: { "x-goog-api-key": env.GEMINI_API_KEY }, signal: AbortSignal.timeout(15000) });
+      if (r.ok) {
+        const all = ((await r.json()) as any).models as { name: string; supportedGenerationMethods?: string[] }[];
+        const ok = all.filter(x => /flash/.test(x.name) && (x.supportedGenerationMethods || []).includes("generateContent") && !/image|tts|live|audio|embed|robotics|computer|learnlm|exp|preview|latest|-\d{3}$/.test(x.name)).map(x => x.name.replace(/^models\//, ""));
+        ok.sort((a, b) => (/lite/.test(a) ? 1 : 0) - (/lite/.test(b) ? 1 : 0) || b.localeCompare(a)); // full flash models first, newest version first
+        others = ok.filter(x => x !== GEMINI_MAIN).slice(0, 3);
+        await env.KV.put("gemini:models", JSON.stringify({ t: Date.now(), m: others }));
+      }
+    }
+  } catch { /* the list is only a bonus; the main model still works without it */ }
+  return [GEMINI_MAIN, ...others];
+}
+async function geminiCall(env: Env, model: string, prompt: string, o: { json?: boolean; temp?: number; ms?: number } = {}): Promise<string> {
+  const think = model === GEMINI_MAIN ? { thinkingConfig: { thinkingLevel: "low" } } : {}; // thinkingLevel is only understood by the newest models
+  let r: Response;
+  try {
+    r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      method: "POST", headers: { "x-goog-api-key": env.GEMINI_API_KEY, "content-type": "application/json" },
+      body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { ...(o.json === false ? {} : { responseMimeType: "application/json" }), temperature: o.temp ?? 0.9, ...think } }),
+      signal: AbortSignal.timeout(o.ms ?? 45000),
+    });
+  } catch (e: any) { throw new Error(`Gemini ${model} ${String(e.message || e).slice(0, 60)}`); } // always starts with "Gemini" so the daily job retries later
+  if (!r.ok) throw new Error(`Gemini ${r.status} (${model}): ${(await r.text()).slice(0, 160)}`);
+  return ((await r.json()) as any).candidates[0].content.parts[0].text as string;
+}
 async function generateJob(env: Env, topic?: string, noFallback = false): Promise<Job> {
   const day = Math.floor(Date.now() / 86400e3), theme = THEMES[new Date().getUTCDay()], shape = SHAPES[day % SHAPES.length];
   const used = JSON.parse((await env.KV.get("topics")) || "[]") as string[];
@@ -73,20 +107,20 @@ Titles must describe THIS video's actual content and curiosity gap (no clickbait
 Return ONLY JSON: {"topic":"","title":"<=70 chars","hook":"2-4 word on-screen title for the first seconds, plain English letters only, no emoji, no punctuation except ? or !","keywords":["up to 5 key words that appear in the captions, e.g. animal or science words"],"yt_title":"<=60 chars, specific to the content, curiosity-driven","yt_description":"3-4 friendly sentences: what the video teaches, one fact from it, and a question to talk about together","caption":"1-2 short sentences with one question","hashtags":["4-6 relevant hashtags"],"scenes":[{"narration":"two short sentences, ${hindi ? "8-12 words" : "14-18 words"} in total"${hindi ? ',"caption_en":"English translation of the narration"' : ""},"visual_query":"8-15 word description of one simple, friendly cartoon illustration for this scene, no text in the picture"}]}`;
   let j: any; let gen = "gemini";
   try {
+  const models = await geminiModels(env);
   for (let attempt = 1; ; attempt++) {
+    const model = models[(attempt - 1) % models.length];
     try {
-      const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent", {
-        method: "POST", headers: { "x-goog-api-key": env.GEMINI_API_KEY, "content-type": "application/json" },
-        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.9, thinkingConfig: { thinkingLevel: "low" } } }),
-        signal: AbortSignal.timeout(45000),
-      });
-      if (!r.ok) throw new Error(`Gemini ${r.status}: ${await r.text()}`);
-      const text = ((await r.json()) as any).candidates[0].content.parts[0].text as string;
+      const text = await geminiCall(env, model, prompt, { temp: 0.9, ms: 55000 });
       j = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
       if (!j.scenes?.length) throw new Error("no scenes");
       if (wc(j) < (hindi ? 75 : 110) && attempt < 3) throw new Error("script too short: " + wc(j) + " words");
+      if (model !== GEMINI_MAIN) gen = "gemini:" + model;
       break;
-    } catch (e: any) { if (attempt >= (noFallback ? 5 : 3) || /Gemini 429/.test(String(e.message))) throw e; await new Promise(r => setTimeout(r, 4000 * attempt)); }
+    } catch (e: any) {
+      if (attempt >= (noFallback ? 6 : 3)) throw e;
+      await new Promise(r => setTimeout(r, / 429/.test(String(e.message)) ? 1000 : 4000 * Math.min(attempt, 3))); // a quota error is per model, so go straight to the next one
+    }
   }
   } catch (geminiErr) {
     if (noFallback) throw geminiErr; // scheduled videos wait for Gemini instead of publishing a weaker Llama script
