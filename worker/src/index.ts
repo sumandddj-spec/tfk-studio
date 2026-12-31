@@ -61,6 +61,7 @@ const SHAPES = [
 // Gemini models to try, best first. The main model is often overloaded (503) or out of free quota (429) for hours, and quotas are per model,
 // so each attempt moves on to the next model. The list of other flash models comes from the API itself and is cached for a day.
 const GEMINI_MAIN = "gemini-3.8-flash";
+const ver = (n: string) => { const m = n.match(/(\d+)\.(\d+)/); return m ? +m[1] * 100 + +m[2] : 0; };
 async function geminiModels(env: Env): Promise<string[]> {
   let others: string[] = [];
   try {
@@ -70,8 +71,8 @@ async function geminiModels(env: Env): Promise<string[]> {
       const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", { headers: { "x-goog-api-key": env.GEMINI_API_KEY }, signal: AbortSignal.timeout(15000) });
       if (r.ok) {
         const all = ((await r.json()) as any).models as { name: string; supportedGenerationMethods?: string[] }[];
-        const ok = all.filter(x => /flash/.test(x.name) && (x.supportedGenerationMethods || []).includes("generateContent") && !/image|tts|live|audio|embed|robotics|computer|learnlm|exp|preview|latest|-\d{3}$/.test(x.name)).map(x => x.name.replace(/^models\//, ""));
-        ok.sort((a, b) => (/lite/.test(a) ? 1 : 0) - (/lite/.test(b) ? 1 : 0) || b.localeCompare(a)); // full flash models first, newest version first
+        const ok = all.filter(x => /flash/.test(x.name) && (x.supportedGenerationMethods || []).includes("generateContent") && !/image|tts|live|audio|embed|robotics|computer|learnlm|omni|exp|preview|latest|-\d{3}$/.test(x.name)).map(x => x.name.replace(/^models\//, ""));
+        ok.sort((a, b) => (/lite/.test(a) ? 1 : 0) - (/lite/.test(b) ? 1 : 0) || ver(b) - ver(a)); // full flash models first, newest version first
         others = ok.filter(x => x !== GEMINI_MAIN).slice(0, 3);
         await env.KV.put("gemini:models", JSON.stringify({ t: Date.now(), m: others }));
       }
@@ -107,7 +108,7 @@ Titles must describe THIS video's actual content and curiosity gap (no clickbait
 Return ONLY JSON: {"topic":"","title":"<=70 chars","hook":"2-4 word on-screen title for the first seconds, plain English letters only, no emoji, no punctuation except ? or !","keywords":["up to 5 key words that appear in the captions, e.g. animal or science words"],"yt_title":"<=60 chars, specific to the content, curiosity-driven","yt_description":"3-4 friendly sentences: what the video teaches, one fact from it, and a question to talk about together","caption":"1-2 short sentences with one question","hashtags":["4-6 relevant hashtags"],"scenes":[{"narration":"two short sentences, ${hindi ? "8-12 words" : "14-18 words"} in total"${hindi ? ',"caption_en":"English translation of the narration"' : ""},"visual_query":"8-15 word description of one simple, friendly cartoon illustration for this scene, no text in the picture"}]}`;
   let j: any; let gen = "gemini";
   try {
-  const models = await geminiModels(env);
+  const models = await geminiModels(env); const tried: string[] = [];
   for (let attempt = 1; ; attempt++) {
     const model = models[(attempt - 1) % models.length];
     try {
@@ -118,14 +119,15 @@ Return ONLY JSON: {"topic":"","title":"<=70 chars","hook":"2-4 word on-screen ti
       if (model !== GEMINI_MAIN) gen = "gemini:" + model;
       break;
     } catch (e: any) {
-      if (attempt >= (noFallback ? 6 : 3)) throw e;
+      tried.push(String(e.message).replace(/\s+/g, " ").replace(/^Gemini /, "").slice(0, 70));
+      if (attempt >= (noFallback ? 6 : 3)) { e.message = "Gemini failed: " + tried.join(" // "); throw e; }
       await new Promise(r => setTimeout(r, / 429/.test(String(e.message)) ? 1000 : 4000 * Math.min(attempt, 3))); // a quota error is per model, so go straight to the next one
     }
   }
   } catch (geminiErr) {
     if (noFallback) throw geminiErr; // scheduled videos wait for Gemini instead of publishing a weaker Llama script
     // Fallback: free Workers AI model
-    gen = "llama(" + String((geminiErr as any).message).slice(0, 60) + ")";
+    gen = "llama(" + String((geminiErr as any).message).slice(0, 400) + ")";
     for (let attempt = 1; ; attempt++) {
       try {
         const out = await env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", { messages: [{ role: "user", content: prompt }], max_tokens: 2800 });
