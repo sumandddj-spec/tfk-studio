@@ -109,18 +109,29 @@ Return ONLY JSON: {"topic":"","title":"<=70 chars","hook":"2-4 word on-screen ti
   let j: any; let gen = "gemini";
   try {
   const models = await geminiModels(env); const tried: string[] = [];
+  const maxWords = hindi ? 115 : 150; // longer than this runs well past 45 seconds; ask once or twice for a shorter script, then accept the shortest one
+  let shortest: any = null, lengthNote = "";
   for (let attempt = 1; ; attempt++) {
     const model = models[(attempt - 1) % models.length];
     try {
-      const text = await geminiCall(env, model, prompt, { temp: 0.9, ms: 55000 });
+      const text = await geminiCall(env, model, prompt + lengthNote, { temp: 0.9, ms: 55000 });
       j = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
       if (!j.scenes?.length) throw new Error("no scenes");
       if (wc(j) < (hindi ? 75 : 110) && attempt < 3) throw new Error("script too short: " + wc(j) + " words");
-      if (model !== GEMINI_MAIN) gen = "gemini:" + model;
+      if (wc(j) > maxWords) {
+        j.__model = model; if (!shortest || wc(j) < wc(shortest)) shortest = j;
+        if (attempt < 3) { lengthNote = `\nIMPORTANT: your previous script had ${wc(j)} words, which is far too long. Write at most ${maxWords - 15} words in total across the 10 scenes: every narration is TWO very short sentences of ${hindi ? "4-5 words" : "6-8 words"} each. Count the words before answering.`; throw new Error("script too long: " + wc(j) + " words"); }
+        j = shortest;
+      }
+      if ((j.__model || model) !== GEMINI_MAIN) gen = "gemini:" + (j.__model || model);
+      delete j.__model;
       break;
     } catch (e: any) {
       tried.push(String(e.message).replace(/\s+/g, " ").replace(/^Gemini /, "").slice(0, 70));
-      if (attempt >= (noFallback ? 6 : 3)) { e.message = "Gemini failed: " + tried.join(" // "); throw e; }
+      if (attempt >= (noFallback ? 6 : 3)) {
+        if (shortest) { j = shortest; delete j.__model; break; } // a long script is better than no video
+        e.message = "Gemini failed: " + tried.join(" // "); throw e;
+      }
       await new Promise(r => setTimeout(r, / 429/.test(String(e.message)) ? 1000 : 4000 * Math.min(attempt, 3))); // a quota error is per model, so go straight to the next one
     }
   }
